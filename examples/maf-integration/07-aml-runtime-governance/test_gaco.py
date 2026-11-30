@@ -52,6 +52,68 @@ class GacoTests(unittest.TestCase):
         self.assertEqual(gaco.measure_floor(case, harness=harness),
                          gaco.measure_floor(self.case, harness=self.harness) + 64)
 
+    # ------------------------------------------------------------ acceptable range
+    def test_range_prefers_passed_projected_onset_and_runs_no_model(self):
+        detail = gaco.measure_floor_detail(self.case, harness=self.harness)
+        floor = detail["floor"]
+        self.harness.config["gaco"]["effective_window"] = 32768
+        self.ollama.requests.clear()
+        report = gaco.acceptable_range(self.case, harness=self.harness, upper=16384)
+
+        self.assertEqual(self.ollama.requests, [])
+        self.assertEqual(report["lower"], floor)
+        self.assertEqual(report["lower_source"], "measured floor")
+        self.assertEqual(report["upper"], 16384)
+        self.assertEqual(report["upper_source"], "projected onset")
+        self.assertTrue(report["upper_verified"])
+        self.assertEqual(report["recommended"], floor)
+        self.assertEqual(report["recommended_lower"], floor)
+        self.assertEqual(report["recommended_upper"], floor + detail["output_room_tokens"])
+        self.assertEqual(
+            report["recommended_range"],
+            {"lower": floor, "upper": floor + detail["output_room_tokens"]},
+        )
+        self.assertEqual(report["model"], self.harness.model["name"])
+        text = gaco.format_range(report)
+        self.assertIn(f"Recommended acceptable context window: {floor} –", text)
+        self.assertIn("projected onset", text)
+
+    def test_range_uses_configured_effective_window_before_advertised(self):
+        case = make_case(lambda h: h["gaco"].update(effective_window=32768))
+        harness = fake_harness(case)
+        report = gaco.acceptable_range(case, harness=harness)
+
+        self.assertEqual(report["upper"], 32768)
+        self.assertEqual(report["upper_source"], "configured effective window")
+        self.assertTrue(report["upper_verified"])
+        text = gaco.format_range(report)
+        self.assertIn("Governing upper boundary: 32768 (configured effective window)", text)
+        self.assertNotIn("not verified", text)
+
+    def test_range_falls_back_to_unverified_advertised_window(self):
+        report = gaco.acceptable_range(self.case, harness=self.harness)
+
+        self.assertEqual(report["upper"], self.harness.model["advertised_window"])
+        self.assertEqual(report["upper_source"], "advertised window")
+        self.assertFalse(report["upper_verified"])
+        text = gaco.format_range(report)
+        self.assertIn("not verified as effective", text)
+        self.assertIn("ceiling, not a guarantee", text)
+        notes = " ".join(report["notes"])
+        for phrase in ("lower bound", "exact", "recommended selectable range", "placeholder ceiling",
+                       "does not prove the model uses"):
+            self.assertIn(phrase, notes)
+
+    def test_range_rejects_an_empty_interval(self):
+        floor = gaco.measure_floor(self.case, harness=self.harness)
+        with self.assertRaisesRegex(ValueError, "no non-empty acceptable range"):
+            gaco.acceptable_range(self.case, harness=self.harness, upper=floor - 1)
+
+    def test_recommended_upper_is_capped_by_the_governing_boundary(self):
+        floor = gaco.measure_floor(self.case, harness=self.harness)
+        report = gaco.acceptable_range(self.case, harness=self.harness, upper=floor + 10)
+        self.assertEqual(report["recommended_range"], {"lower": floor, "upper": floor + 10})
+
     # ------------------------------------------------------------ oracle
     def test_probe_is_the_verdict(self):
         self.assertTrue(gaco.probe(self.case, self.base * 2, harness=self.harness))

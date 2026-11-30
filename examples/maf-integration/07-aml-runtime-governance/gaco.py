@@ -12,6 +12,7 @@ existing deterministic trace-integrity check plus the required-evidence check.
 
     python gaco.py --initial-window 4096
     python gaco.py --initial-window 1024 --json gaco_report.json
+    python gaco.py --range
 
 No window length is hard-coded here. The floor is measured from the case; the search bounds
 come from the harness config (``model.advertised_window``, optional ``harness.gaco``).
@@ -25,6 +26,7 @@ Optional ``harness.gaco`` settings and their defaults:
     floor_margin_tokens  extra tokens added to the measured floor (default 0: the floor is an
                          exact count).
     max_window           search ceiling (default model.advertised_window; the smaller wins).
+    effective_window     optional usable upper bound for acceptable_range reporting.
     growth_factor        ratio for the upward search (default 2: doubling; a ratio, not a
                          window length).
     confirm_probes       repeat runs required at the suggested window (default 1).
@@ -354,7 +356,121 @@ def optimize(
     }
 
 
-# ---------------------------------------------------------------- 5. report
+# ---------------------------------------------------------------- 5. acceptable range (reporting only; no search)
+def acceptable_range(
+    case_json: Mapping[str, Any],
+    *,
+    harness: Harness | None = None,
+    upper: int | None = None,
+) -> dict[str, Any]:
+    """Report the context-window interval available for this case without probing it.
+
+    The lower bound reuses the exact measured floor. The upper bound is caller-supplied,
+    configured, or advertised, in that priority order. This function is advisory and changes
+    only GACO's output shape; it does not run the existing search or alter ``optimize``.
+    """
+
+    harness = harness or load_harness(case_json)
+    floor_detail = measure_floor_detail(case_json, harness=harness)
+    lower = floor_detail["floor"]
+    gaco_settings = harness.config.get("gaco", {})
+    if upper is not None:
+        if isinstance(upper, bool):
+            raise ValueError("upper must be a positive number of tokens")
+        upper_value = int(upper)
+        upper_source = "projected onset"
+        upper_verified = True
+    elif gaco_settings.get("effective_window") is not None:
+        upper_value = int(gaco_settings["effective_window"])
+        upper_source = "configured effective window"
+        upper_verified = True
+    else:
+        try:
+            upper_value = int(harness.model["advertised_window"])
+        except KeyError:
+            raise HarnessConfigError(
+                "harness.model.advertised_window is required when no range upper bound or "
+                "harness.gaco.effective_window is configured"
+            ) from None
+        upper_source = "advertised window"
+        upper_verified = False
+
+    if upper_value <= 0:
+        raise ValueError("upper must be a positive number of tokens")
+    if upper_value < lower:
+        raise ValueError(
+            f"upper bound ({upper_value}) is below the measured floor ({lower}); "
+            "there is no non-empty acceptable range"
+        )
+
+    # The selectable band stays close to the cheapest safe point. Its headroom
+    # comes from the agent's existing configured reply allowance, not a new
+    # hard-coded token count, and it can never cross the governing upper bound.
+    headroom = max(0, int(floor_detail["output_room_tokens"]))
+    recommended_lower = lower
+    recommended_upper = min(upper_value, lower + headroom)
+
+    if upper_source == "projected onset":
+        upper_note = (
+            f"The upper bound is the projected onset ({upper_value}) and is treated as the safety boundary for "
+            "this range report; the onset remains a projection, not a guaranteed future failure point."
+        )
+    elif upper_verified:
+        upper_note = (
+            f"The upper bound is the configured effective window ({upper_value}) and is treated as a real "
+            "safety boundary for this range report."
+        )
+    else:
+        upper_note = (
+            f"The upper bound is the advertised window ({upper_value}), not verified as effective; it is a "
+            "placeholder ceiling, not a safety guarantee."
+        )
+    return {
+        "lower": lower,
+        "lower_source": "measured floor",
+        "upper": upper_value,
+        "upper_source": upper_source,
+        "upper_verified": upper_verified,
+        "recommended": lower,
+        "recommended_lower": recommended_lower,
+        "recommended_upper": recommended_upper,
+        "recommended_range": {"lower": recommended_lower, "upper": recommended_upper},
+        "model": harness.model["name"],
+        "notes": [
+            f"The lower bound ({lower}) is exact: it is the measured floor and requires no model runs.",
+            f"The recommended selectable range is {recommended_lower}–{recommended_upper} tokens. Its lower "
+            f"limit is the exact floor; its upper limit adds {headroom} tokens of operational headroom from "
+            "the agent's configured output-room allowance and is capped by the governing upper bound.",
+            f"A user may choose any context-window value from {recommended_lower} through "
+            f"{recommended_upper}; {recommended_lower} remains the cheapest safe choice.",
+            upper_note,
+            "Acceptable means the required evidence fits across the range; it does not prove the model uses "
+            "that evidence well at every point. Projection and validation are required for that claim.",
+        ],
+    }
+
+
+def format_range(range_report: Mapping[str, Any]) -> str:
+    """Short, explicit headline for an ``acceptable_range`` report."""
+
+    lower, upper = int(range_report["lower"]), int(range_report["upper"])
+    recommended_lower = int(range_report.get("recommended_lower", range_report["recommended"]))
+    recommended_upper = int(range_report.get("recommended_upper", range_report["recommended"]))
+    source = str(range_report["upper_source"])
+    headline = (
+        f"Recommended acceptable context window: {recommended_lower} – {recommended_upper} tokens. "
+        f"Pick any value in this range ({recommended_lower} is the measured floor and cheapest safe choice). "
+        f"Governing upper boundary: {upper} ({source})."
+    )
+    if source == "advertised window" and not bool(range_report.get("upper_verified")):
+        headline += (
+            f" The upper bound is the advertised window ({upper}), not verified as effective — "
+            "treat as a ceiling, not a guarantee."
+        )
+    return headline
+
+
+# ---------------------------------------------------------------- 6. report
 NOTES = (
     "Advisory: GACO suggests a window. It does not set it, and it does not change the client's pipeline, "
     "prompts, data, or settings.",
@@ -432,7 +548,7 @@ def format_report(report: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-# ---------------------------------------------------------------- 6. CLI
+# ---------------------------------------------------------------- 7. CLI
 def _main() -> None:
     import argparse
     import sys
@@ -440,15 +556,22 @@ def _main() -> None:
     parser = argparse.ArgumentParser(description="GACO: suggest the smallest safe context window for one case.")
     parser.add_argument("--definition", default="client_pipelines/healthcare_pipeline.json")
     parser.add_argument("--records", default="harness_cases/healthcare_contraindication.json")
-    parser.add_argument("--initial-window", type=int, required=True, help="the client's current context window")
+    parser.add_argument("--initial-window", type=int, help="the client's current context window")
+    parser.add_argument("--range", action="store_true", help="report the acceptable context-window range")
     parser.add_argument("--json", help="also write the full report (with the probe ladder) to this file")
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     with open(args.records, encoding="utf-8") as handle:
         case = case_json_for(args.definition, json.load(handle))
     harness = load_harness(case)
-    report = optimize(case, args.initial_window, harness=harness)
-    print(format_report(report))
+    if args.range:
+        report = acceptable_range(case, harness=harness)
+        print(format_range(report))
+    else:
+        if args.initial_window is None:
+            parser.error("--initial-window is required unless --range is used")
+        report = optimize(case, args.initial_window, harness=harness)
+        print(format_report(report))
     if args.json:
         with open(args.json, "w", encoding="utf-8") as handle:
             json.dump(report, handle, indent=2, default=str)
@@ -459,6 +582,8 @@ if __name__ == "__main__":
 
 
 __all__ = [
+    "acceptable_range",
+    "format_range",
     "format_report",
     "measure_floor",
     "measure_floor_detail",

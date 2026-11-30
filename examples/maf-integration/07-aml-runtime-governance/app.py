@@ -556,6 +556,57 @@ def render_gaco_report(report: dict, source: str) -> None:
     )
 
 
+def render_gaco_range(report: dict) -> None:
+    """Client-facing acceptable-range result from ``gaco.acceptable_range``."""
+
+    recommended_lower = int(report.get("recommended_lower", report["recommended"]))
+    recommended_upper = int(report.get("recommended_upper", report["recommended"]))
+    upper_warning = not report["upper_verified"]
+    css = "review" if upper_warning else "continue"
+    verification = "UNVERIFIED PLACEHOLDER" if upper_warning else "VERIFIED RANGE INPUT"
+    st.markdown(
+        f'<div class="verdict {css}"><div class="label">GACO ACCEPTABLE RANGE · ADVISORY</div>'
+        f'<h2>Recommended: {esc(recommended_lower)} – {esc(recommended_upper)} tokens</h2>'
+        '<p>Choose any context-window value inside this recommended interval. The lower limit is the exact '
+        'measured floor; the upper limit adds model-configured operational headroom.</p>'
+        f'<p><b>Governing ceiling:</b> {esc(report["upper"])} tokens · '
+        f'{esc(report["upper_source"])} · {verification}</p>'
+        f'<p>{esc(gaco.format_range(report))}</p></div>',
+        unsafe_allow_html=True,
+    )
+    st.dataframe([{
+        "bound": "Recommended lower limit",
+        "tokens": recommended_lower,
+        "source": report["lower_source"],
+        "status": "EXACT · MEASURED",
+    }, {
+        "bound": "Recommended upper limit",
+        "tokens": recommended_upper,
+        "source": "floor + configured output-room headroom",
+        "status": "SELECTABLE RANGE LIMIT",
+    }], hide_index=True, width="stretch")
+    if recommended_upper > recommended_lower:
+        chosen = st.slider(
+            "Choose a context-window value from the recommended range",
+            min_value=recommended_lower,
+            max_value=recommended_upper,
+            value=recommended_lower,
+            step=1,
+            key=f"gaco_range_choice_{recommended_lower}_{recommended_upper}",
+        )
+    else:
+        chosen = recommended_lower
+        st.info(f"Only one selectable value is available: {chosen} tokens.")
+    st.success(
+        f"Selected context window: {chosen} tokens. This is advisory; GACO has not changed the model or pipeline."
+    )
+    st.markdown(
+        '<div class="loss"><h3>Range constraints</h3>'
+        f'<ul>{"".join(f"<li>{esc(note)}</li>" for note in report["notes"])}</ul></div>',
+        unsafe_allow_html=True,
+    )
+
+
 if selected_reference == "Healthcare":
     st.markdown('<p class="section-label">GACO · SMALLEST SAFE CONTEXT WINDOW</p>', unsafe_allow_html=True)
     st.markdown('<h2 class="section-title">GACO · smallest safe context window</h2>', unsafe_allow_html=True)
@@ -566,6 +617,30 @@ if selected_reference == "Healthcare":
         f"<code>harness_cases/{esc(GACO_CASE_FILE.name)}</code>.</p>",
         unsafe_allow_html=True,
     )
+    st.markdown("### Acceptable context-window range")
+    st.caption(
+        "Measures the exact lower floor without running the GACO search. The upper bound comes from "
+        "harness.gaco.effective_window when configured; otherwise the model's advertised window is shown "
+        "honestly as an unverified placeholder. Runtime tokenizer/template calibration still requires Ollama."
+    )
+    if st.button("Calculate acceptable range", key="gaco_range_run"):
+        st.session_state.pop("gaco_range", None)
+        with st.spinner("Measuring the exact floor and selecting the configured upper bound"):
+            try:
+                range_case = case_json_for(
+                    str(PIPELINE_PATH), json.loads(GACO_CASE_FILE.read_text(encoding="utf-8")),
+                )
+                range_report = gaco.acceptable_range(range_case, harness=load_harness(range_case))
+            except (RuntimeError, ValueError, OSError, KeyError, AssertionError) as exc:
+                st.session_state.gaco_range = {"error": str(exc)}
+            else:
+                st.session_state.gaco_range = {"report": range_report}
+    range_state = st.session_state.get("gaco_range")
+    if range_state and range_state.get("error"):
+        st.error(f"The acceptable range could not be measured: {range_state['error']}")
+    elif range_state:
+        render_gaco_range(range_state["report"])
+
     gaco_source = st.radio("GACO report source", GACO_SOURCES, horizontal=True, key="gaco_source")
     if gaco_source == GACO_SOURCES[0]:
         if not GACO_SAVED_REPORT.exists():
