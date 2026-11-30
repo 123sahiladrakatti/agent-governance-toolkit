@@ -191,8 +191,13 @@ can't rig the result), which is also easy for a model to skip past.
 ## GACO: suggest the smallest safe window (advisory)
 
 `gaco.py` suggests a context window for one case; it never sets one or edits the client's pipeline.
-Run `python gaco.py --initial-window 4096` (add `--json gaco_report.json` for the full report, or
-`--definition` / `--records` for another case). It first measures the **floor** with no model runs:
+Run `python gaco.py --initial-window 4096` (add `--json gaco_report.json` for the full report and
+`--definition` / `--records` for another case). Use `python gaco.py --range` for the
+measured-floor-to-upper-bound acceptable range. The range uses `harness.gaco.effective_window`
+when configured; otherwise its advertised-window upper bound is explicitly unverified and is a
+placeholder ceiling rather than a guarantee. For user selection, it recommends a narrower band:
+the measured floor through the floor plus the agent's configured output-room allowance, capped by
+that governing upper boundary. GACO first measures the **floor** with no model runs:
 the exact token count of the decision agent's assembled prompt, plus the reply room the agent
 requests (`num_predict`), plus an optional `floor_margin_tokens`. It then probes your initial window
 with one real run of the clean case (no synthesized history). If that run passes, it binary-searches

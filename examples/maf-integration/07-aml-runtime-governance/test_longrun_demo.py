@@ -16,6 +16,7 @@ from longrun_demo import (
     format_report,
     required_finding,
     run_demo,
+    run_projected_overflow_demo,
     synthesize_accumulated_context,
 )
 from test_instrumentation import FakeOllama, FakeTokenizer, fake_harness, make_case
@@ -142,6 +143,20 @@ class LongRunTests(unittest.TestCase):
         self.assertFalse(c2["agent_used_finding"])
         self.assertEqual(c2["mechanism"], "degradation")
         self.assertIn("yes, but buried mid-context", format_report(report))
+
+    def test_projected_demo_validates_the_exact_overflow_target(self):
+        window = self.base * 2
+        report = run_projected_overflow_demo(
+            self.case, window, 50, window, harness=self.harness,
+        )
+
+        self.assertTrue(report["projected_fast_forward"])
+        self.assertEqual(report["projected_history_target"], window)
+        self.assertEqual(report["case2"]["placement"], "overflowed")
+        self.assertEqual(report["case2_attempts"], [report["case2"]])
+        self.assertGreaterEqual(report["case2"]["history_tokens"], window)
+        self.assertFalse(report["case2"]["passed"])
+        self.assertEqual(report["case2"]["mechanism"], "overflow")
 
     def test_case1_failure_is_reported_honestly(self):
         report = run_demo(self.case, self.base // 2, 50, self.base, harness=self.harness)
