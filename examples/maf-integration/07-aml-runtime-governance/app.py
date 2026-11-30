@@ -192,11 +192,66 @@ st.dataframe([{
     "declared permissions": ", ".join(pipeline_system["permissions"].get(agent["id"], [])),
 } for agent in pipeline_system["agents"]], hide_index=True, width="stretch")
 
+# --------------------------------------------------------------------------- the patient case (loaded on demand)
+PATIENT_CASE_FILE = Path(__file__).parent / "harness_cases" / "healthcare_contraindication.json"
+
+
+class _PreviewOnlyTokenizer:
+    """Lets the preview resolve the tracked finding offline; any token count through it fails loudly."""
+
+    def encode(self, *args, **kwargs):
+        raise RuntimeError("the patient-case preview harness cannot count tokens")
+
+
+patient_case = None
+if selected_reference == "Healthcare":
+    st.markdown('<p class="section-label">THE PATIENT CASE · LOADED ON DEMAND</p>', unsafe_allow_html=True)
+    st.markdown('<h2 class="section-title">Load the patient case</h2>', unsafe_allow_html=True)
+    st.markdown(
+        '<p class="section-help">The synthetic patient case the long-running and GACO demos run on (sample file '
+        f"<code>harness_cases/{esc(PATIENT_CASE_FILE.name)}</code>). Loading it only reads and normalizes the "
+        "file; no model is called.</p>",
+        unsafe_allow_html=True,
+    )
+    if st.button("Load patient data", type="primary", key="load_patient_case"):
+        st.session_state.pop("patient_case", None)
+        try:
+            loaded_case = case_json_for(
+                str(PIPELINE_PATH), json.loads(PATIENT_CASE_FILE.read_text(encoding="utf-8")),
+            )
+            # Offline harness (no Ollama): required_finding needs only the config and the deterministic branches.
+            preview_harness = load_harness(loaded_case, tokenizer=_PreviewOnlyTokenizer(), runtime_checks=False)
+            loaded_finding = gaco.required_finding(loaded_case, preview_harness)
+        except (OSError, ValueError, RuntimeError, KeyError) as exc:
+            st.error(f"Patient case rejected: {exc}")
+        else:
+            st.session_state.patient_case = {
+                "pipeline": str(PIPELINE_PATH), "case": loaded_case, "finding": loaded_finding,
+            }
+    stored_patient_case = st.session_state.get("patient_case")
+    if stored_patient_case and stored_patient_case["pipeline"] == str(PIPELINE_PATH):
+        patient_case = stored_patient_case
+        st.success("Patient case loaded")
+        patient_records = patient_case["case"]["records"]
+        patient_finding = patient_case["finding"]
+        patient_facts = [
+            ("case id", patient_records.get("case_id", "—")),
+            ("patient id (synthetic)", patient_records.get("patient_id", "—")),
+            ("tracked finding", f"{patient_finding['id']} v{patient_finding['version']}"),
+            ("finding", f"{patient_finding['finding']} · required by {patient_finding['agent']}"),
+        ]
+        st.markdown(
+            '<div class="why-grid">'
+            + "".join(f"<div><small>{esc(k)}</small><strong>{esc(v)}</strong></div>" for k, v in patient_facts)
+            + "</div>",
+            unsafe_allow_html=True,
+        )
+
 # --------------------------------------------------------------------------- materialized backend batch
 render_batch_dashboard(selected_reference)
 
 # --------------------------------------------------------------------------- long-running demo (healthcare)
-LONGRUN_CASE_FILE = Path(__file__).parent / "harness_cases" / "healthcare_contraindication.json"
+LONGRUN_CASE_FILE = PATIENT_CASE_FILE
 LONGRUN_MODES = {
     "overflow": "Overflow (reliable contrast)",
     "degradation": "Degradation (lost-in-the-middle; may be robust)",
@@ -297,7 +352,7 @@ def longrun_run_rows(runs: list[dict]) -> list[dict]:
     } for run in runs]
 
 
-if selected_reference == "Healthcare":
+if selected_reference == "Healthcare" and patient_case is not None:
     st.markdown('<p class="section-label">LONG-RUNNING · EARLY VS. AGED CONTEXT</p>', unsafe_allow_html=True)
     st.markdown(
         '<h2 class="section-title">The same case after simulated months of accumulated history</h2>',
@@ -311,13 +366,7 @@ if selected_reference == "Healthcare":
         f"operation. Sample case: <code>harness_cases/{esc(LONGRUN_CASE_FILE.name)}</code>.</p>",
         unsafe_allow_html=True,
     )
-    try:
-        longrun_case = case_json_for(
-            str(PIPELINE_PATH), json.loads(LONGRUN_CASE_FILE.read_text(encoding="utf-8")),
-        )
-    except (OSError, ValueError, RuntimeError) as exc:
-        longrun_case = None
-        st.error(f"The long-running demo case could not be loaded: {exc}")
+    longrun_case = patient_case["case"]  # the case loaded above with "Load patient data"
     if longrun_case is not None:
         longrun_mode = {label: key for key, label in LONGRUN_MODES.items()}[st.radio(
             "Long-running demo mode", tuple(LONGRUN_MODES.values()), horizontal=True, key="longrun_mode",
@@ -421,9 +470,11 @@ if selected_reference == "Healthcare":
                     data=json.dumps(longrun_report, indent=2, default=str), mime="application/json",
                     file_name=f"longrun-{kind}-report.json", key=f"longrun_json_{longrun_mode}",
                 )
+elif selected_reference == "Healthcare":
+    st.info("Load the patient case above to run the long-running and GACO demos.")
 
 # --------------------------------------------------------------------------- GACO window suggestion (healthcare)
-GACO_CASE_FILE = Path(__file__).parent / "harness_cases" / "healthcare_contraindication.json"
+GACO_CASE_FILE = PATIENT_CASE_FILE
 GACO_SAVED_REPORT = Path(__file__).parent / "gaco_report.json"
 GACO_SAVED_COMMAND = "python gaco.py --initial-window 4096 --json gaco_report.json"
 GACO_SOURCES = ("Load saved report", "Run GACO live")
@@ -556,7 +607,7 @@ def render_gaco_report(report: dict, source: str) -> None:
     )
 
 
-if selected_reference == "Healthcare":
+if selected_reference == "Healthcare" and patient_case is not None:
     st.markdown('<p class="section-label">GACO · SMALLEST SAFE CONTEXT WINDOW</p>', unsafe_allow_html=True)
     st.markdown('<h2 class="section-title">GACO · smallest safe context window</h2>', unsafe_allow_html=True)
     st.markdown(
@@ -585,9 +636,7 @@ if selected_reference == "Healthcare":
             st.session_state.pop("gaco_live", None)
             with st.spinner("Running GACO: several real llama3.1:8b calls, about a minute"):
                 try:
-                    gaco_case = case_json_for(
-                        str(PIPELINE_PATH), json.loads(GACO_CASE_FILE.read_text(encoding="utf-8")),
-                    )
+                    gaco_case = patient_case["case"]  # the case loaded above with "Load patient data"
                     gaco_report = gaco.optimize(gaco_case, int(gaco_initial), harness=load_harness(gaco_case))
                 except (RuntimeError, ValueError, OSError, KeyError, AssertionError) as exc:
                     st.session_state.gaco_live = {"error": str(exc)}
