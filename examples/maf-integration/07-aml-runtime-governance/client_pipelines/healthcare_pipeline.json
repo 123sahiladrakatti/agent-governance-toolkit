@@ -285,6 +285,13 @@
         "margin_tokens": 512
       }
     },
+    "gaco_projection": {
+      "description": "Project the long-running context-loss crossover from a small measured early-run sample, then fast-forward once to validate the estimated Case 2 state.",
+      "sample_runs": 5,
+      "placement": "overflowed",
+      "maximum_accumulated_tokens": 28000,
+      "resolution": 16
+    },
     "gaco": {
       "description": "GACO window optimizer (advisory). Suggests the smallest context window at which this case's required evidence fits, survives and is carried into the decision; it never sets the window. Floor = exact token count of the decision agent's assembled prompt + output room + floor_margin_tokens. The search is capped at model.advertised_window (or max_window, if set and smaller).",
       "prompt_builder": "healthcare.llm_decision_agent:build_case_file",

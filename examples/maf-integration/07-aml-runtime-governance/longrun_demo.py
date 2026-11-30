@@ -268,6 +268,51 @@ def run_demo(
     }
 
 
+def run_projected_overflow_demo(
+    case_json: Mapping[str, Any],
+    window: int,
+    early_size: int,
+    projected_size: int,
+    *,
+    harness: Harness | None = None,
+) -> dict[str, Any]:
+    """Validate one projection-selected overflow state without enlarging it.
+
+    Unlike ``run_demo``, this does not try a buried state and then grow history
+    to the full window.  ``projected_size`` is used exactly as the synthesis
+    target with the finding at the front, matching ``gaco_project``'s default
+    threshold placement.  The measured tokenizer may round the target upward
+    to finish the final neutral history note; that actual size is reported.
+    """
+
+    harness = harness or load_harness(case_json)
+    if window <= 0 or early_size <= 0 or projected_size <= 0:
+        raise ValueError("window, early_size, and projected_size must be positive")
+    original_records = copy.deepcopy(case_json["records"])
+    finding = required_finding(case_json, harness)
+    case1_context = synthesize_accumulated_context(
+        early_size, finding, "recent_end", harness=harness,
+    )
+    case2_context = synthesize_accumulated_context(
+        projected_size, finding, "overflowed", harness=harness,
+    )
+    case1 = _case(case_json, window, case1_context, finding, harness)
+    case2 = _case(case_json, window, case2_context, finding, harness)
+    if case_json["records"] != original_records:
+        raise RuntimeError("the demo altered the case records")
+    return {
+        "finding": {k: finding[k] for k in ("id", "version", "finding", "agent")},
+        "window": window,
+        "case1": case1,
+        "case2": case2,
+        "case2_attempts": [case2],
+        "burial_alone_insufficient": False,
+        "projected_fast_forward": True,
+        "projected_history_target": projected_size,
+        "model": harness.model["name"],
+    }
+
+
 # ---------------------------------------------------------------- report
 def _yes_no(value: Any) -> str:
     return "yes" if value is True else "no" if value is False else "unknown"
@@ -632,5 +677,6 @@ __all__ = [
     "required_finding",
     "run_degradation_demo",
     "run_demo",
+    "run_projected_overflow_demo",
     "synthesize_accumulated_context",
 ]

@@ -13,6 +13,8 @@ The Streamlit demo lets a user choose an AML company pipeline or a healthcare co
 
 The healthcare reference shows cross-agent context loss: the allergy-safety agent can emit a current v2 contraindication while the care-decision agent consumes an older v1 no-contraindication result. The generic provenance/version checker detects the inconsistency and Action Governance requires human review. A safe medication/allergy combination passes. This is synthetic demonstration logic; real healthcare integrations would use the company's pipeline/log adapter, EHR/formulary records, clinical policies, model/prompts, and validated correctness component.
 
+To project a long-running agent's context-loss crossover from ten short measured runs, use `python3 gaco_project.py --definition client_pipelines/healthcare_pipeline.json --records harness_cases/healthcare_contraindication.json --runs 10 --window 4096 --json projection.json`. The headline reports measured tokens-per-run growth, a confidence-bounded run/time range, and the overflow/degradation mechanism detected at the accelerated threshold. The ten short calls and their timing are real; the later horizon is extrapolated and the fast-forwarded accumulated history is a synthesized proxy, not months of execution or a guaranteed failure date. The measured onset is also returned as the verified upper input to `gaco.acceptable_range`.
+
 The runtime sequence is:
 
 1. A customer pipeline or log adapter emits the declared system description and per-run trace.
@@ -85,6 +87,7 @@ This live smoke check is separate from the mocked unit tests and may fail if the
 - `batch_worker.py`: backend batch ingestion and governance process.
 - `batch_store.py`: incremental SQLite result contract between workers and the frontend.
 - `batch_dashboard.py`: fast, read-only client view over materialized batch results.
+- `gaco_project.py`: short-run measurement, accelerated loss-onset search, and confidence-bounded long-horizon projection.
 - `app.py`: AML/healthcare reference selector and batch governance dashboard.
 - `test_aml_governance.py`: deterministic governance behavior tests.
 - `test_nemo_integration.py`: isolated adapter and Action Governance tests using mocked NeMo verdicts.

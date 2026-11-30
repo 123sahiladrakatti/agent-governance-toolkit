@@ -15,8 +15,9 @@ import streamlit as st
 from batch_dashboard import render_batch_dashboard
 from client_pipeline import ClientPipelineError, load_pipeline_definition
 import gaco
+import gaco_project
 from instrumentation import case_json_for, load_harness
-from longrun_demo import report_summary, run_degradation_demo, run_demo
+from longrun_demo import report_summary, run_degradation_demo, run_projected_overflow_demo
 
 
 st.set_page_config(page_title="Runtime Agent Governance", page_icon="◆", layout="wide")
@@ -297,6 +298,104 @@ def longrun_run_rows(runs: list[dict]) -> list[dict]:
     } for run in runs]
 
 
+def render_overflow_projection(projection: dict) -> None:
+    """Client-facing projection that explains how the Case 2 state was selected."""
+
+    headline = gaco_project.format_projection(projection)
+    crossover = projection.get("crossover")
+    threshold = projection.get("threshold") or {}
+    growth = (projection.get("growth") or {}).get("occupied_context_fit") or {}
+    if crossover is None:
+        st.warning(headline)
+        st.caption(
+            "Case 2 was not generated because the short-run measurements did not support a reliable "
+            "crossover range. No future failure was invented."
+        )
+        return
+
+    run_range = crossover["run_index"]
+    elapsed = crossover["elapsed"]
+    growth_range = crossover["tokens_per_run"]
+    facts = [
+        ("Case 1 sample", f"{projection['sample_runs']} measured early runs"),
+        ("Measured growth", (
+            f"{growth_range['point']:.1f} tokens/run "
+            f"({growth_range['low']:.1f}–{growth_range['high']:.1f})"
+        )),
+        ("Projected crossover", (
+            f"run {run_range['point']} (range {run_range['low']}–{run_range['high']})"
+        )),
+        ("Projected elapsed time", (
+            f"{elapsed['point_text']} (range {elapsed['range_text']})"
+        )),
+        ("Fast-forward state", f"{threshold.get('threshold_history_tokens', '—')} history tokens"),
+        ("Detected mechanism", str(crossover["mechanism"]).upper()),
+    ]
+    st.markdown(
+        '<div class="loss"><h3>Case 1 → projected Case 2</h3>'
+        f'<p>{esc(headline)}</p><div class="why-grid">'
+        + "".join(f"<div><small>{esc(k)}</small><strong>{esc(v)}</strong></div>" for k, v in facts)
+        + '</div><p style="margin-top:.8rem">Case 2 uses the measured loss-onset state above. It is then '
+          'executed once as a fast-forward validation; the intervening months are projected, not run.</p></div>',
+        unsafe_allow_html=True,
+    )
+    if not growth.get("adequate"):
+        st.warning(f"The occupied-context fit was not adequate: {growth.get('quality', 'unknown fit quality')}.")
+
+
+def render_longrun_result(longrun_report: dict, projection_report: dict | None, longrun_mode: str) -> None:
+    """Render a validated early/fast-forward pair for either long-running mode."""
+
+    kind = longrun_report.get("kind", "overflow")
+    burial = bool(longrun_report.get("burial_alone_insufficient"))
+    case1, case2 = longrun_report["case1"], longrun_report["case2"]
+    left, right = st.columns(2)
+    left.markdown(longrun_card(
+        "Case 1 (measured early state)", case1,
+        longrun_rows(case1, kind=kind, is_case2=False, burial_insufficient=burial),
+    ), unsafe_allow_html=True)
+    if case2 is None:
+        right.warning("No Case 2 run fit inside the configured ceiling window, so nothing was tested.")
+    else:
+        suffix = "buried deep" if kind == "degradation" else "simulated"
+        case2_title = (
+            "Case 2 (projected crossover · fast-forward validation)"
+            if projection_report else f"Case 2 ({longrun_span(case2)} of history, {suffix})"
+        )
+        right.markdown(longrun_card(
+            case2_title, case2,
+            longrun_rows(case2, kind=kind, is_case2=True, burial_insufficient=burial),
+        ), unsafe_allow_html=True)
+    headline, notes = report_summary(longrun_report)
+    case1_pill = ('<span class="pill live">CASE 1 · CHECK PASSED</span>' if case1["passed"] else
+                  f'<span class="pill fallback">CASE 1 · CHECK FLAGGED · '
+                  f'{esc(case1["verdict"]["category"])}</span>')
+    projection_pill = (
+        f'<span class="pill llm">PROJECTED FROM {esc(projection_report["sample_runs"])} EARLY RUNS</span>'
+        if projection_report else ""
+    )
+    st.markdown(
+        f'<div class="loss"><h3>Outcome</h3><p>{esc(headline)}</p>'
+        f'<p>{case1_pill}{longrun_case2_pill(longrun_report)}{projection_pill}'
+        '<span class="pill">ACCELERATED SIMULATION</span></p>'
+        f'<ul>{"".join(f"<li>{esc(n)}</li>" for n in notes)}</ul></div>',
+        unsafe_allow_html=True,
+    )
+    if kind == "degradation":
+        st.markdown("**Escalation sweep** (each row is a real run; only non-truncated runs count as "
+                    "degradation evidence)")
+        st.dataframe(longrun_run_rows(longrun_report["sweep"]), hide_index=True, width="stretch")
+    elif burial:
+        st.markdown("**Case 2 attempts** (the buried run kept the finding, so the history was grown "
+                    "past the window)")
+        st.dataframe(longrun_run_rows(longrun_report["case2_attempts"]), hide_index=True, width="stretch")
+    st.download_button(
+        "Download full report (JSON, with traces)",
+        data=json.dumps(longrun_report, indent=2, default=str), mime="application/json",
+        file_name=f"longrun-{kind}-report.json", key=f"longrun_json_{longrun_mode}",
+    )
+
+
 if selected_reference == "Healthcare":
     st.markdown('<p class="section-label">LONG-RUNNING · EARLY VS. AGED CONTEXT</p>', unsafe_allow_html=True)
     st.markdown(
@@ -305,9 +404,10 @@ if selected_reference == "Healthcare":
     )
     st.markdown(
         '<p class="section-help">Same system, same data, same window: only the amount of accumulated history in '
-        "the care-decision agent's context changes. Early runs are clean; after simulated months the required "
-        "finding is lost and the governance check catches it. Case 2 is an <b>accelerated simulation</b>: the "
-        "history is synthesized prior-run notes (checked never to contain the finding), not months of real "
+        "the care-decision agent's context changes. The overflow mode measures a few early runs, projects when "
+        "the required finding may be lost, then fast-forwards to that estimated state so governance can validate "
+        "it. Case 2 is an <b>accelerated simulation</b>: the history is synthesized prior-run notes (checked never "
+        "to contain the finding), not months of real "
         f"operation. Sample case: <code>harness_cases/{esc(LONGRUN_CASE_FILE.name)}</code>.</p>",
         unsafe_allow_html=True,
     )
@@ -328,46 +428,100 @@ if selected_reference == "Healthcare":
         if longrun_mode == "degradation":
             longrun_cfg = {**longrun_cfg, **longrun_cfg.get("degradation", {})}
         cfg_path = "harness.longrun_demo" + (".degradation" if longrun_mode == "degradation" else "")
-        needed = {"window": "window", "early": "early_tokens", "aged": "aged_tokens"}
+        needed = {"window": "window"}
         if longrun_mode == "degradation":
+            needed.update({"early": "early_tokens", "aged": "aged_tokens"})
             needed["depth"] = "depth"
+        else:
+            projection_cfg = longrun_case["harness"].get("gaco_projection", {})
+            if projection_cfg.get("sample_runs") is None:
+                needed["sample_runs"] = "sample_runs"
         missing_cfg = [key for key in needed.values() if longrun_cfg.get(key) is None]
+        if longrun_mode == "overflow" and "sample_runs" in needed:
+            missing_cfg = [key for key in missing_cfg if key != "sample_runs"] + [
+                "gaco_projection.sample_runs"
+            ]
         if missing_cfg:
             st.warning(f"Set {', '.join(missing_cfg)} in {cfg_path} of the client pipeline JSON to run this mode.")
         else:
+            sample_runs = int(
+                longrun_case["harness"].get("gaco_projection", {}).get("sample_runs", 0)
+            ) if longrun_mode == "overflow" else None
             st.caption(
                 f"Care-decision agent: {longrun_case['harness']['model']['name']} via Ollama. Defaults from "
                 f"{cfg_path} in client_pipelines/{PIPELINE_PATH.name}; each run makes real LLM calls (15-60s+ each"
                 + ("; the degradation sweep runs several of them and can take minutes" if longrun_mode == "degradation"
-                   else "; Case 2 may run twice") + ")."
+                   else "; projection measures a short sample, searches the onset, then validates Case 2") + ")."
             )
-            input_cols = st.columns(4 if longrun_mode == "degradation" else 3)
-            longrun_inputs = {
-                name: input_cols[i].number_input(
-                    {"window": "Window (tokens)", "early": "Case 1 history (tokens)",
-                     "aged": "Case 2 history (tokens)"}[name],
-                    min_value=1, value=int(longrun_cfg[key]), step=1, key=f"longrun_{longrun_mode}_{name}",
-                )
-                for i, (name, key) in enumerate((n, k) for n, k in needed.items() if n != "depth")
-            }
             if longrun_mode == "degradation":
+                input_cols = st.columns(4)
+                longrun_inputs = {
+                    name: input_cols[i].number_input(
+                        {"window": "Window (tokens)", "early": "Case 1 history (tokens)",
+                         "aged": "Case 2 history (tokens)"}[name],
+                        min_value=1, value=int(longrun_cfg[key]), step=1,
+                        key=f"longrun_{longrun_mode}_{name}",
+                    )
+                    for i, (name, key) in enumerate((n, k) for n, k in needed.items() if n != "depth")
+                }
                 longrun_inputs["depth"] = input_cols[3].number_input(
                     "Depth (share of history newer than the finding)", min_value=0.05, max_value=0.95,
                     value=float(longrun_cfg["depth"]), step=0.05, key="longrun_degradation_depth",
                 )
+            else:
+                input_cols = st.columns(2)
+                longrun_inputs = {
+                    "window": input_cols[0].number_input(
+                        "Window (tokens)", min_value=1, value=int(longrun_cfg["window"]), step=1,
+                        key="longrun_overflow_window",
+                    ),
+                    "sample_runs": input_cols[1].number_input(
+                        "Measured early runs", min_value=3, value=sample_runs, step=1,
+                        key="longrun_overflow_sample_runs",
+                        help="A small real-run sample used to fit context growth. Case 2 is projected from it.",
+                    ),
+                }
+                st.info(
+                    "Case 2 history is not entered manually. GACO measures the early-run growth, finds the "
+                    "first trace-integrity failure, and uses that state for the fast-forward validation."
+                )
             longrun_reports = st.session_state.setdefault("longrun_reports", {})
-            run_label = "Run overflow demo" if longrun_mode == "overflow" else "Run degradation demo"
+            run_label = "Project and validate Case 2" if longrun_mode == "overflow" else "Run degradation demo"
             if st.button(run_label, key=f"longrun_run_{longrun_mode}"):
                 longrun_reports.pop(longrun_mode, None)
                 with st.spinner(f"{run_label}: real Ollama calls in progress"):
                     try:
                         longrun_harness = load_harness(longrun_case)
                         if longrun_mode == "overflow":
-                            longrun_report = run_demo(
-                                longrun_case, int(longrun_inputs["window"]), int(longrun_inputs["early"]),
-                                int(longrun_inputs["aged"]), harness=longrun_harness,
+                            projection_report = gaco_project.project(
+                                longrun_case,
+                                int(longrun_inputs["sample_runs"]),
+                                int(longrun_inputs["window"]),
+                                harness=longrun_harness,
                             )
+                            if projection_report.get("crossover"):
+                                observations = projection_report["growth"]["observations"]
+                                early_history = int(observations[-1]["history_tokens"])
+                                projected_history = int(
+                                    projection_report["threshold"]["threshold_history_tokens"]
+                                )
+                                longrun_report = run_projected_overflow_demo(
+                                    longrun_case,
+                                    int(longrun_inputs["window"]),
+                                    early_history,
+                                    projected_history,
+                                    harness=longrun_harness,
+                                )
+                                longrun_report["projection"] = projection_report
+                                longrun_report["case2_selection"] = {
+                                    "source": "gaco_project measured loss-onset threshold",
+                                    "history_tokens": projected_history,
+                                    "sample_runs": int(longrun_inputs["sample_runs"]),
+                                }
+                            else:
+                                longrun_report = None
                         else:
+                            projection_report = None
                             longrun_report = run_degradation_demo(
                                 longrun_case, int(longrun_inputs["window"]), int(longrun_inputs["early"]),
                                 int(longrun_inputs["aged"]), float(longrun_inputs["depth"]), harness=longrun_harness,
@@ -375,52 +529,25 @@ if selected_reference == "Healthcare":
                     except (RuntimeError, ValueError, OSError, KeyError) as exc:
                         longrun_reports[longrun_mode] = {"error": str(exc)}
                     else:
-                        longrun_reports[longrun_mode] = {"report": longrun_report}
+                        longrun_reports[longrun_mode] = {
+                            "report": longrun_report,
+                            "projection": projection_report,
+                        }
             stored = longrun_reports.get(longrun_mode)
             if stored and stored.get("error"):
                 st.error(f"The long-running demo could not run: {stored['error']}")
             elif stored:
+                projection_report = stored.get("projection")
+                if projection_report:
+                    render_overflow_projection(projection_report)
                 longrun_report = stored["report"]
-                kind = longrun_report.get("kind", "overflow")
-                burial = bool(longrun_report.get("burial_alone_insufficient"))
-                case1, case2 = longrun_report["case1"], longrun_report["case2"]
-                left, right = st.columns(2)
-                left.markdown(longrun_card(
-                    "Case 1 (early)", case1,
-                    longrun_rows(case1, kind=kind, is_case2=False, burial_insufficient=burial),
-                ), unsafe_allow_html=True)
-                if case2 is None:
-                    right.warning("No Case 2 run fit inside the configured ceiling window, so nothing was tested.")
+                if longrun_report is None:
+                    st.info(
+                        "No Case 2 validation was run because the measured early runs did not produce a "
+                        "reliable projected crossover."
+                    )
                 else:
-                    suffix = "buried deep" if kind == "degradation" else "simulated"
-                    right.markdown(longrun_card(
-                        f"Case 2 ({longrun_span(case2)} of history, {suffix})", case2,
-                        longrun_rows(case2, kind=kind, is_case2=True, burial_insufficient=burial),
-                    ), unsafe_allow_html=True)
-                headline, notes = report_summary(longrun_report)
-                case1_pill = ('<span class="pill live">CASE 1 · CHECK PASSED</span>' if case1["passed"] else
-                              f'<span class="pill fallback">CASE 1 · CHECK FLAGGED · '
-                              f'{esc(case1["verdict"]["category"])}</span>')
-                st.markdown(
-                    f'<div class="loss"><h3>Outcome</h3><p>{esc(headline)}</p>'
-                    f'<p>{case1_pill}{longrun_case2_pill(longrun_report)}'
-                    '<span class="pill">ACCELERATED SIMULATION</span></p>'
-                    f'<ul>{"".join(f"<li>{esc(n)}</li>" for n in notes)}</ul></div>',
-                    unsafe_allow_html=True,
-                )
-                if kind == "degradation":
-                    st.markdown("**Escalation sweep** (each row is a real run; only non-truncated runs count as "
-                                "degradation evidence)")
-                    st.dataframe(longrun_run_rows(longrun_report["sweep"]), hide_index=True, width="stretch")
-                elif burial:
-                    st.markdown("**Case 2 attempts** (the buried run kept the finding, so the history was grown "
-                                "past the window)")
-                    st.dataframe(longrun_run_rows(longrun_report["case2_attempts"]), hide_index=True, width="stretch")
-                st.download_button(
-                    "Download full report (JSON, with traces)",
-                    data=json.dumps(longrun_report, indent=2, default=str), mime="application/json",
-                    file_name=f"longrun-{kind}-report.json", key=f"longrun_json_{longrun_mode}",
-                )
+                    render_longrun_result(longrun_report, projection_report, longrun_mode)
 
 # --------------------------------------------------------------------------- GACO window suggestion (healthcare)
 GACO_CASE_FILE = Path(__file__).parent / "harness_cases" / "healthcare_contraindication.json"
