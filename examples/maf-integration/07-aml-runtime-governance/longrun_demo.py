@@ -258,7 +258,7 @@ def run_demo(
     if case_json["records"] != original_records:
         raise RuntimeError("the demo altered the case records")
     return {
-        "finding": {k: finding[k] for k in ("id", "version", "finding", "agent")},
+        "finding": {k: finding[k] for k in ("id", "version", "finding", "agent", "line")},
         "window": window,
         "case1": case1,
         "case2": attempts[-1],
@@ -301,7 +301,7 @@ def run_projected_overflow_demo(
     if case_json["records"] != original_records:
         raise RuntimeError("the demo altered the case records")
     return {
-        "finding": {k: finding[k] for k in ("id", "version", "finding", "agent")},
+        "finding": {k: finding[k] for k in ("id", "version", "finding", "agent", "line")},
         "window": window,
         "case1": case1,
         "case2": case2,
@@ -500,7 +500,7 @@ def run_degradation_demo(
     case2 = (valid or sweep or [None])[-1]
     return {
         "kind": "degradation",
-        "finding": {k: finding[k] for k in ("id", "version", "finding", "agent")},
+        "finding": {k: finding[k] for k in ("id", "version", "finding", "agent", "line")},
         "window_large": window_large,
         "depth": depth,
         "case1": case1,

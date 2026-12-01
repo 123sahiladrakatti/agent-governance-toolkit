@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import html
 import io
+import json
 import re
 from datetime import datetime, timezone
 from typing import Any
@@ -327,6 +328,148 @@ def build_case_report(
     return buffer.getvalue()
 
 
+def build_longrun_trace_report(
+    longrun_report: dict[str, Any],
+    projection: dict[str, Any] | None = None,
+    proof: dict[str, Any] | None = None,
+) -> bytes:
+    """PDF evidence/trace report for the displayed Case 1 and Case 2.
+
+    The report is built only from already-computed UI results. It does not run
+    the model, projection, or governance checks again.
+    """
+
+    styles = getSampleStyleSheet()
+    body = ParagraphStyle("lr-body", parent=styles["BodyText"], fontSize=8.5, leading=11, textColor=INK)
+    small = ParagraphStyle("lr-small", parent=body, fontSize=7.5, leading=9.5, textColor=MUTED)
+    cell = ParagraphStyle("lr-cell", parent=body, fontSize=7.5, leading=9)
+    label = ParagraphStyle("lr-label", parent=cell, fontName="Helvetica-Bold")
+    code = ParagraphStyle("lr-code", parent=cell, fontName="Courier", fontSize=6.5, leading=8, wordWrap="CJK")
+    h1 = ParagraphStyle("lr-h1", parent=styles["Title"], fontSize=18, leading=22, alignment=0, textColor=INK)
+    h2 = ParagraphStyle("lr-h2", parent=styles["Heading2"], fontSize=12, leading=15, textColor=INK,
+                        spaceBefore=9, spaceAfter=4)
+    flow: list[Any] = []
+
+    def para(text: Any, style=body) -> Paragraph:
+        return Paragraph(_clean(text).replace("\n", "<br/>"), style)
+
+    def table(rows: list[list[Any]], widths: list[float], header: bool = True) -> None:
+        cells = [[value if isinstance(value, Paragraph) else para(value, cell) for value in row] for row in rows]
+        commands = [
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("GRID", (0, 0), (-1, -1), 0.4, LINE),
+            ("LEFTPADDING", (0, 0), (-1, -1), 4), ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+            ("TOPPADDING", (0, 0), (-1, -1), 3), ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+        ]
+        if header:
+            commands += [("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#eef2f4")),
+                         ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold")]
+        item = Table(cells, colWidths=widths, repeatRows=1 if header else 0)
+        item.setStyle(TableStyle(commands))
+        flow.append(item)
+
+    finding = longrun_report.get("finding") or {}
+    flow += [para("Runtime Agent Governance · projected context-loss trace report", small),
+             Paragraph("Case 1 / Case 2 governance evidence", h1)]
+    flow.append(para(
+        "This PDF is generated from the already-displayed early and fast-forward results. It does not re-run "
+        "the model. Case 2 is an accelerated proxy for accumulated operation, and projection dates/runs are "
+        "estimates rather than guarantees."
+    ))
+
+    if projection and projection.get("crossover"):
+        cross = projection["crossover"]
+        run = cross["run_index"]
+        elapsed = cross["elapsed"]
+        flow.append(Paragraph("Projection summary", h2))
+        table([
+            [para("Measured early runs", label), projection.get("sample_runs")],
+            [para("Projected crossover", label), f"run {run.get('point')} (range {run.get('low')}-{run.get('high')})"],
+            [para("Projected elapsed time", label),
+             f"{elapsed.get('point_text')} (range {elapsed.get('range_text')})"],
+            [para("Expected mechanism", label), cross.get("mechanism")],
+        ], [1.8 * inch, 5.4 * inch], header=False)
+
+    flow.append(Paragraph("Required information: used in Case 1, lost in Case 2", h2))
+    content = finding.get("line") or (
+        f"{finding.get('id', 'required finding')} v{finding.get('version', '?')} · {finding.get('finding', '')}"
+    )
+    flow.append(para(content, code))
+    flow.append(Spacer(1, 4))
+    if proof:
+        rows = [[para(value, label) for value in (
+            "Displayed state", "Information status", "Inside processed window", "Used", "Decision", "Governance"
+        )]]
+        for evidence in proof.get("evidence_comparison", []):
+            rows.append([
+                evidence.get("case"), evidence.get("status"),
+                _yes_no_pdf(evidence.get("inside_processed_window")),
+                _yes_no_pdf(evidence.get("used_by_decision_agent")), evidence.get("decision"),
+                evidence.get("governance_result"),
+            ])
+        table(rows, [1.35 * inch, 1.35 * inch, 1.15 * inch, 0.55 * inch, 1.55 * inch, 1.25 * inch])
+        flow += [Spacer(1, 4), para(proof.get("statement", ""))]
+
+    flow.append(Paragraph("Case comparison", h2))
+    comparison = [[para(value, label) for value in (
+        "Case", "Window", "History", "Occupied", "Processed", "Finding inside", "Finding used", "Decision", "Check"
+    )]]
+    for key, title in (("case1", "Case 1 · measured early state"),
+                       ("case2", "Case 2 · projected fast-forward")):
+        case = longrun_report.get(key) or {}
+        comparison.append([
+            title, case.get("window"), case.get("history_tokens"), case.get("occupied_tokens"),
+            case.get("processed_tokens"), _yes_no_pdf(case.get("finding_inside_window")),
+            _yes_no_pdf(case.get("agent_used_finding")), case.get("decision"),
+            "PASS" if case.get("passed") else "CATCHES LOSS",
+        ])
+    table(comparison, [1.1 * inch, 0.5 * inch, 0.55 * inch, 0.6 * inch, 0.6 * inch,
+                       0.7 * inch, 0.65 * inch, 1.3 * inch, 0.85 * inch])
+
+    flow.append(Paragraph("Trace appendix", h2))
+    flow.append(para(
+        "Every record below comes from the original instrumented runs. The assembled prompt is intentionally "
+        "not embedded; token counts, evidence status, decisions, and governance fields are retained.",
+        small,
+    ))
+    for key, title in (("case1", "Case 1"), ("case2", "Case 2")):
+        case = longrun_report.get(key) or {}
+        for index, record in enumerate(case.get("trace") or [], start=1):
+            agent = record.get("agent") or "unknown agent"
+            flow.append(Paragraph(_clean(f"{title} trace {index} · {agent}"), h2))
+            rows = [[para("Field", label), para("Recorded value", label)]]
+            for field, value in record.items():
+                if field == "assembled_prompt":
+                    continue
+                rendered = json.dumps(value, sort_keys=True, default=str) if isinstance(value, (dict, list)) else str(value)
+                rows.append([para(field, code), para(rendered, code)])
+            table(rows, [1.7 * inch, 5.5 * inch])
+
+    generated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+    def footer(canvas, doc) -> None:
+        canvas.saveState()
+        canvas.setFont("Helvetica", 7)
+        canvas.setFillColor(MUTED)
+        canvas.drawString(0.6 * inch, 0.35 * inch, "Accelerated projection; advisory governance evidence.")
+        canvas.drawRightString(letter[0] - 0.6 * inch, 0.35 * inch, f"Generated {generated} · page {doc.page}")
+        canvas.restoreState()
+
+    buffer = io.BytesIO()
+    document = SimpleDocTemplate(
+        buffer, pagesize=letter, leftMargin=0.6 * inch, rightMargin=0.6 * inch,
+        topMargin=0.55 * inch, bottomMargin=0.65 * inch,
+        title="Projected context-loss governance trace", author="Runtime Agent Governance demo",
+        pageCompression=0,
+    )
+    document.build(flow, onFirstPage=footer, onLaterPages=footer)
+    return buffer.getvalue()
+
+
+def _yes_no_pdf(value: Any) -> str:
+    return "yes" if value is True else "no" if value is False else "unknown"
+
+
 def _wrap(text: str, width: int) -> list[str]:
     words, lines, line = text.split(), [], ""
     for word in words:
@@ -338,4 +481,4 @@ def _wrap(text: str, width: int) -> list[str]:
     return lines + ([line] if line else [])
 
 
-__all__ = ["MODE_LABELS", "build_case_report", "mask_identifier", "mask_name"]
+__all__ = ["MODE_LABELS", "build_case_report", "build_longrun_trace_report", "mask_identifier", "mask_name"]

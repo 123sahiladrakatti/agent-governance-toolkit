@@ -162,6 +162,50 @@ class GacoProjectTests(unittest.TestCase):
         self.assertIsNone(report["crossover"])
         self.assertIn("no reliable crossover range", report["headline"])
 
+    def test_governance_proof_uses_the_displayed_early_and_fast_forward_cases(self):
+        projection = {
+            "crossover": {
+                "mechanism": "overflow",
+                "run_index": {"point": 70, "low": 54, "high": 91},
+            },
+            "threshold": {"threshold_history_tokens": 2_706},
+        }
+        validation = {
+            "case1": {
+                "window": 4_096, "history_tokens": 197, "occupied_tokens": 1_590,
+                "processed_tokens": 1_590, "truncated": False,
+                "finding_present_in_prompt": True,
+                "finding_inside_window": True, "agent_used_finding": True,
+                "passed": True, "mechanism": None,
+            },
+            "case2": {
+                "window": 4_096, "history_tokens": 2_706, "occupied_tokens": 4_099,
+                "processed_tokens": 4_096, "truncated": True,
+                "finding_present_in_prompt": True,
+                "finding_inside_window": False, "agent_used_finding": False,
+                "passed": False, "mechanism": "overflow",
+            },
+            "finding": {
+                "id": "allergy-safety", "version": 2, "finding": "contraindication",
+                "agent": "allergy-safety",
+                "line": "[REPORT allergy-safety v2] STATUS: CONTRAINDICATION",
+            },
+        }
+
+        proof = gaco_project.governance_proof(projection, validation)
+
+        self.assertTrue(proof["verified"])
+        self.assertTrue(proof["same_window"])
+        self.assertTrue(proof["mechanism_matches"])
+        self.assertEqual(proof["boundary"]["validated_history_tokens"], 2_706)
+        self.assertEqual([case["governance_result"] for case in proof["cases"]], ["PASS", "CATCHES LOSS"])
+        self.assertEqual(proof["required_information"]["source_agent"], "allergy-safety")
+        self.assertIn("STATUS: CONTRAINDICATION", proof["required_information"]["content"])
+        self.assertEqual(proof["evidence_comparison"][0]["status"], "RETAINED AND USED")
+        self.assertEqual(proof["evidence_comparison"][1]["status"], "LOST FROM PROCESSED CONTEXT")
+        self.assertIn("displayed early state", proof["statement"])
+        self.assertIn("does not run a separate clean-case experiment", " ".join(proof["notes"]))
+
 
 if __name__ == "__main__":
     unittest.main()

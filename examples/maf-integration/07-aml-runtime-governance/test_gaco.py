@@ -119,6 +119,62 @@ class GacoTests(unittest.TestCase):
         self.assertTrue(gaco.probe(self.case, self.base * 2, harness=self.harness))
         self.assertFalse(gaco.probe(self.case, self.base // 2, harness=self.harness))
 
+    # ------------------------------------------------------------ governance boundary
+    def test_governance_boundary_uses_two_adjacent_oracle_runs(self):
+        floor = gaco.measure_floor(self.case, harness=self.harness)
+        calls = []
+
+        def scripted(case_json, window, harness):
+            calls.append(window)
+            passed = window >= floor
+            return {
+                "window": window,
+                "passed": passed,
+                "category": None if passed else "runtime-overflow",
+                "reason": "",
+                "assembled_tokens": floor,
+                "processed_tokens": floor if passed else window,
+                "truncated": not passed,
+                "decision": None,
+                "evidence_check": "measured-only",
+                "model_calls": 1,
+            }
+
+        with mock.patch.object(gaco, "_run_probe", side_effect=scripted):
+            report = gaco.governance_boundary(self.case, harness=self.harness)
+
+        self.assertEqual(calls, [floor - 1, floor])
+        self.assertEqual(report["safety_line"], floor)
+        self.assertFalse(report["below_line"]["passed"])
+        self.assertTrue(report["below_line"]["evidence_lost"])
+        self.assertEqual(report["below_line"]["mechanism"], "overflow")
+        self.assertTrue(report["at_line"]["passed"])
+        self.assertTrue(report["verified"])
+        self.assertEqual(report["model_runs"], 2)
+        self.assertIn(f"at or above {floor} tokens", report["guarantee"])
+        text = gaco.format_boundary(report)
+        self.assertIn(f"Governance safety line: {floor} tokens", text)
+        self.assertIn("safety boundary, not a cost setting", text)
+        notes = " ".join(report["notes"])
+        for phrase in ("does not prove the model reasons", "Across a workload", "real demonstrated runs"):
+            self.assertIn(phrase, notes)
+
+    def test_governance_boundary_refuses_unproven_floor(self):
+        # This fake runtime only counts input occupancy, while the measured floor
+        # also reserves reply room. Consequently floor - 1 still passes; the
+        # governance report must preserve that observation rather than invent a loss.
+        report = gaco.governance_boundary(self.case, harness=self.harness)
+
+        self.assertTrue(report["below_line"]["passed"])
+        self.assertTrue(report["at_line"]["passed"])
+        self.assertFalse(report["verified"])
+        self.assertEqual(report["scope"], "clean case with no accumulated history")
+        self.assertEqual(report["accumulated_history_tokens"], 0)
+        self.assertEqual(report["floor_components"]["prompt_tokens"], self.base)
+        self.assertIn("not verified", report["guarantee"])
+        self.assertIn("not verified as the exact evidence-loss line", gaco.format_boundary(report))
+        self.assertIn("zero accumulated-history tokens", " ".join(report["notes"]))
+
     # ------------------------------------------------------------ search
     def test_over_provisioned_client_searches_down_to_the_floor(self):
         floor = gaco.measure_floor(self.case, harness=self.harness)

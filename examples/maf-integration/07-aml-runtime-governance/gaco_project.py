@@ -535,6 +535,134 @@ def project(
     return report
 
 
+def governance_proof(
+    projection: Mapping[str, Any],
+    validation_report: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Build governance proof from the displayed early and fast-forward cases.
+
+    This performs no model call and no new search. It reads the real validation
+    outcomes already produced for Case 1 and Case 2 and checks that the only
+    intended change was accumulated context at the same window.
+    """
+
+    crossover = projection.get("crossover")
+    if not crossover:
+        raise ValueError("a projected crossover is required to build governance proof")
+    case1 = validation_report.get("case1")
+    case2 = validation_report.get("case2")
+    if not isinstance(case1, Mapping) or not isinstance(case2, Mapping):
+        raise ValueError("validation_report must contain Case 1 and Case 2 outcomes")
+
+    same_window = case1.get("window") == case2.get("window")
+    case1_carried = bool(case1.get("passed") and case1.get("agent_used_finding") is True)
+    case2_lost = bool(not case2.get("passed") and case2.get("agent_used_finding") is False)
+    observed_mechanism = str(case2.get("mechanism") or "indeterminate")
+    projected_mechanism = str(crossover.get("mechanism") or "indeterminate")
+    mechanism_matches = (
+        observed_mechanism == projected_mechanism
+        or "indeterminate" in {observed_mechanism, projected_mechanism}
+    )
+    verified = bool(same_window and case1_carried and case2_lost and mechanism_matches)
+    threshold = projection.get("threshold") or {}
+    run_range = crossover.get("run_index") or {}
+
+    if verified:
+        statement = (
+            "Governance proof confirmed: in the displayed early state the required finding reached the "
+            "decision; at the projected fast-forward state it was lost, and the existing governance check "
+            f"caught the loss via {observed_mechanism}."
+        )
+    else:
+        statement = (
+            "Governance proof was not confirmed by the displayed pair; the early case must pass, the "
+            "fast-forward case must lose the finding, both must use the same window, and the observed mechanism "
+            "must agree with the projection."
+        )
+
+    def case_result(label: str, case: Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            "case": label,
+            "window": case.get("window"),
+            "history_tokens": case.get("history_tokens"),
+            "occupied_tokens": case.get("occupied_tokens"),
+            "finding_inside_window": case.get("finding_inside_window"),
+            "finding_used": case.get("agent_used_finding"),
+            "passed": bool(case.get("passed")),
+            "governance_result": "PASS" if case.get("passed") else "CATCHES LOSS",
+            "mechanism": case.get("mechanism"),
+        }
+
+    finding = validation_report.get("finding") or {}
+    finding_label = str(finding.get("id") or "required finding")
+    if finding.get("version") is not None:
+        finding_label += f" v{finding['version']}"
+    if finding.get("finding"):
+        finding_label += f" · {finding['finding']}"
+
+    def evidence_result(label: str, case: Mapping[str, Any]) -> dict[str, Any]:
+        inside = case.get("finding_inside_window")
+        used = case.get("agent_used_finding")
+        if inside is False:
+            status = "LOST FROM PROCESSED CONTEXT"
+        elif inside is True and used is True:
+            status = "RETAINED AND USED"
+        elif inside is True and used is False:
+            status = "RETAINED BUT NOT USED"
+        else:
+            status = "UNCONFIRMED"
+        return {
+            "case": label,
+            "information": finding_label,
+            "present_in_assembled_prompt": case.get("finding_present_in_prompt"),
+            "inside_processed_window": inside,
+            "used_by_decision_agent": used,
+            "decision": case.get("decision"),
+            "governance_result": "PASS" if case.get("passed") else "CATCHES LOSS",
+            "mechanism": case.get("mechanism"),
+            "status": status,
+        }
+
+    return {
+        "kind": "projected-case-governance-proof",
+        "verified": verified,
+        "statement": statement,
+        "same_window": same_window,
+        "projected_run": {
+            "point": run_range.get("point"),
+            "low": run_range.get("low"),
+            "high": run_range.get("high"),
+        },
+        "boundary": {
+            "window": case2.get("window"),
+            "projected_history_tokens": threshold.get("threshold_history_tokens"),
+            "validated_history_tokens": case2.get("history_tokens"),
+            "occupied_tokens": case2.get("occupied_tokens"),
+        },
+        "projected_mechanism": projected_mechanism,
+        "observed_mechanism": observed_mechanism,
+        "mechanism_matches": mechanism_matches,
+        "required_information": {
+            "id": finding.get("id"),
+            "version": finding.get("version"),
+            "finding": finding.get("finding"),
+            "source_agent": finding.get("agent"),
+            "content": finding.get("line") or finding_label,
+        },
+        "cases": [case_result("Case 1 · measured early state", case1),
+                  case_result("Case 2 · projected fast-forward", case2)],
+        "evidence_comparison": [evidence_result("Case 1 · measured early state", case1),
+                                evidence_result("Case 2 · projected fast-forward", case2)],
+        "notes": [
+            "This proof is derived directly from the Case 1 and Case 2 outcomes displayed above; it does not "
+            "run a separate clean-case experiment.",
+            "The case data and context window are the same; accumulated history is the changed condition.",
+            "Case 2 is an accelerated proxy for the projected future state. The run/time crossover remains a "
+            "projection, not a guaranteed date.",
+        ],
+    }
+
+
 def format_projection(projection: Mapping[str, Any]) -> str:
     """Return a concise, explicitly projective headline."""
 
@@ -601,6 +729,7 @@ if __name__ == "__main__":
 __all__ = [
     "find_threshold",
     "format_projection",
+    "governance_proof",
     "measure_growth",
     "project",
 ]

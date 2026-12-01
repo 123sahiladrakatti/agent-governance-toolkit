@@ -470,7 +470,148 @@ def format_range(range_report: Mapping[str, Any]) -> str:
     return headline
 
 
-# ---------------------------------------------------------------- 6. report
+# ---------------------------------------------------------------- 6. governance boundary (same floor + oracle, new framing)
+def _boundary_probe(case_json: Mapping[str, Any], window: int, harness: Harness) -> dict[str, Any]:
+    """One existing-oracle run, shaped for the governance proof."""
+
+    detail = _run_probe(case_json, window, harness)
+    assembled, processed = detail.get("assembled_tokens"), detail.get("processed_tokens")
+    truncated = bool(detail.get("truncated")) or (
+        assembled is not None and processed is not None and assembled > processed
+    )
+    category = detail.get("category")
+    if detail["passed"]:
+        mechanism = None
+    elif truncated or category == "runtime-overflow":
+        mechanism = "overflow"
+    elif category == "required-evidence-not-carried":
+        mechanism = "degradation"
+    else:
+        mechanism = category or "indeterminate"
+    evidence_lost = bool(
+        not detail["passed"]
+        and (truncated or category in {"runtime-overflow", "required-evidence-not-carried"})
+    )
+    return {
+        "window": window,
+        "passed": bool(detail["passed"]),
+        "evidence_lost": evidence_lost,
+        "mechanism": mechanism,
+        "category": category,
+        "assembled_tokens": assembled,
+        "processed_tokens": processed,
+        "truncated": detail.get("truncated"),
+        "evidence_check": detail.get("evidence_check"),
+    }
+
+
+def governance_boundary(
+    case_json: Mapping[str, Any],
+    *,
+    harness: Harness | None = None,
+) -> dict[str, Any]:
+    """Read GACO's measured floor as a governance line and prove it with two runs.
+
+    This is deliberately not another optimizer. It reuses ``measure_floor`` and
+    the same ``run_case``-backed probe used by ``optimize``. A line is called
+    verified only when the adjacent observations demonstrate a failing run just
+    below it and a passing run at it.
+    """
+
+    harness = harness or load_harness(case_json)
+    floor = measure_floor(case_json, harness=harness)
+    detail = measure_floor_detail(case_json, harness=harness)
+    below_window = max(1, floor - 1)
+    below = _boundary_probe(case_json, below_window, harness)
+    at_line = _boundary_probe(case_json, floor, harness)
+    distinct = below_window < floor
+    verified = bool(distinct and below["evidence_lost"] and at_line["passed"])
+    agent = str(detail["agent"])
+    finding = dict(detail["finding"])
+    finding_text = f"{finding['finding']} finding ({finding['id']})"
+
+    if verified:
+        guarantee = (
+            f"at or above {floor} tokens, the required evidence for {agent} fits and is carried into the "
+            "decision; below it, the governance check catches the loss"
+        )
+        proof_note = (
+            f"The below-line failure at {below_window} tokens and the at-line pass at {floor} tokens are two "
+            "real demonstrated runs, not assertions."
+        )
+    else:
+        observations = (
+            f"below-line {'PASS' if below['passed'] else 'FAIL'}, "
+            f"at-line {'PASS' if at_line['passed'] else 'FAIL'}"
+        )
+        guarantee = (
+            f"not verified for the clean case: the adjacent proof runs produced {observations}; {floor} tokens "
+            f"includes {detail['output_room_tokens']} reserved output tokens, so it is an operating floor but "
+            "these runs do not demonstrate it as the exact input-evidence loss boundary"
+        )
+        proof_note = (
+            f"The two real clean-case proof runs produced {observations}. The report therefore does not claim "
+            "a sharp input-loss boundary at this floor. Long-running accumulated-history loss is a different "
+            "scope and is measured by the projection/fast-forward module."
+        )
+
+    return {
+        "kind": "gaco-governance-boundary",
+        "scope": "clean case with no accumulated history",
+        "accumulated_history_tokens": 0,
+        "safety_line": floor,
+        "verified": verified,
+        "below_line": below,
+        "at_line": at_line,
+        "guarantee": guarantee,
+        "agent": agent,
+        "finding": finding,
+        "finding_text": finding_text,
+        "floor_components": {
+            "prompt_tokens": detail["prompt_tokens"],
+            "output_room_tokens": detail["output_room_tokens"],
+            "margin_tokens": detail["margin_tokens"],
+        },
+        "model": harness.model["name"],
+        "model_runs": 2,
+        "notes": [
+            "Scope: these two probes run the clean case with zero accumulated-history tokens. They do not test "
+            "the projected long-running Case 2 state.",
+            "The safety line governs whether required evidence fits and survives; even when verified, it does "
+            "not prove the model reasons over that evidence well. Behavioural validation is separate.",
+            "The boundary applies to this tested case. Across a workload, use the maximum verified safety line "
+            "from the representative cases.",
+            proof_note,
+            "This is a governance safety view of the existing measured floor and oracle, not a new search or "
+            "a cost-setting operation.",
+        ],
+    }
+
+
+def format_boundary(boundary: Mapping[str, Any]) -> str:
+    """Governance-framed headline for ``governance_boundary``."""
+
+    floor = int(boundary["safety_line"])
+    agent = str(boundary["agent"])
+    finding = str(boundary.get("finding_text") or "required finding")
+    below = boundary["below_line"]
+    if boundary.get("verified"):
+        mechanism = below.get("mechanism") or "indeterminate"
+        return (
+            f"Governance safety line: {floor} tokens. At or above it, the {agent} agent's required {finding} "
+            f"reaches the decision. Below it, the finding is lost and the governance check catches it "
+            f"({mechanism}). This is a safety boundary, not a cost setting."
+        )
+    return (
+        f"Clean-case governance floor candidate: {floor} tokens, not verified as the exact evidence-loss line. "
+        f"Window {below['window']} {'passed' if below['passed'] else 'failed'} and window {floor} "
+        f"{'passed' if boundary['at_line']['passed'] else 'failed'} with zero accumulated history; therefore "
+        "these clean-case runs do not contradict a separate long-running overflow result. This is a safety "
+        "assessment, not a cost setting."
+    )
+
+
+# ---------------------------------------------------------------- 7. report
 NOTES = (
     "Advisory: GACO suggests a window. It does not set it, and it does not change the client's pipeline, "
     "prompts, data, or settings.",
@@ -548,7 +689,7 @@ def format_report(report: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-# ---------------------------------------------------------------- 7. CLI
+# ---------------------------------------------------------------- 8. CLI
 def _main() -> None:
     import argparse
     import sys
@@ -557,19 +698,27 @@ def _main() -> None:
     parser.add_argument("--definition", default="client_pipelines/healthcare_pipeline.json")
     parser.add_argument("--records", default="harness_cases/healthcare_contraindication.json")
     parser.add_argument("--initial-window", type=int, help="the client's current context window")
-    parser.add_argument("--range", action="store_true", help="report the acceptable context-window range")
-    parser.add_argument("--json", help="also write the full report (with the probe ladder) to this file")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--range", action="store_true", help="report the acceptable context-window range")
+    mode.add_argument(
+        "--governance", action="store_true",
+        help="prove and report the measured floor as a governance safety line",
+    )
+    parser.add_argument("--json", help="also write the full report JSON to this file")
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     with open(args.records, encoding="utf-8") as handle:
         case = case_json_for(args.definition, json.load(handle))
     harness = load_harness(case)
-    if args.range:
+    if args.governance:
+        report = governance_boundary(case, harness=harness)
+        print(format_boundary(report))
+    elif args.range:
         report = acceptable_range(case, harness=harness)
         print(format_range(report))
     else:
         if args.initial_window is None:
-            parser.error("--initial-window is required unless --range is used")
+            parser.error("--initial-window is required unless --range or --governance is used")
         report = optimize(case, args.initial_window, harness=harness)
         print(format_report(report))
     if args.json:
@@ -583,8 +732,10 @@ if __name__ == "__main__":
 
 __all__ = [
     "acceptable_range",
+    "format_boundary",
     "format_range",
     "format_report",
+    "governance_boundary",
     "measure_floor",
     "measure_floor_detail",
     "optimize",

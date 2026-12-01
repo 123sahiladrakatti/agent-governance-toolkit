@@ -18,6 +18,7 @@ import gaco
 import gaco_project
 from instrumentation import case_json_for, load_harness
 from longrun_demo import report_summary, run_degradation_demo, run_projected_overflow_demo
+from report_pdf import build_longrun_trace_report
 
 
 st.set_page_config(page_title="Runtime Agent Governance", page_icon="◆", layout="wide")
@@ -343,12 +344,79 @@ def render_overflow_projection(projection: dict) -> None:
         st.warning(f"The occupied-context fit was not adequate: {growth.get('quality', 'unknown fit quality')}.")
 
 
+def render_projected_governance_proof(proof: dict) -> None:
+    """Show governance proof derived from the displayed Case 1/Case 2 pair."""
+
+    verified = bool(proof.get("verified"))
+    css = "continue" if verified else "review"
+    status = "CROSSOVER CONFIRMED" if verified else "CROSSOVER NOT CONFIRMED"
+    boundary = proof["boundary"]
+    projected_run = proof["projected_run"]
+    st.markdown(
+        f'<div class="verdict {css}"><div class="label">GOVERNANCE PROOF · {status}</div>'
+        f'<h2>{"Catches context loss" if verified else "Proof incomplete"}</h2>'
+        f'<p>{esc(proof["statement"])}</p><div class="why-grid">'
+        f'<div><small>Fixed window</small><strong>{esc(boundary["window"])} tokens</strong></div>'
+        f'<div><small>Projected loss onset</small><strong>{esc(boundary["projected_history_tokens"])} history tokens</strong></div>'
+        f'<div><small>Validated Case 2</small><strong>{esc(boundary["occupied_tokens"])} occupied tokens</strong></div>'
+        f'<div><small>Projected crossover</small><strong>run {esc(projected_run["point"])} '
+        f'({esc(projected_run["low"])}–{esc(projected_run["high"])})</strong></div>'
+        '</div></div>',
+        unsafe_allow_html=True,
+    )
+    rows = []
+    for case in proof["cases"]:
+        rows.append({
+            "displayed state": case["case"],
+            "window": case["window"],
+            "history tokens": case["history_tokens"],
+            "occupied tokens": case["occupied_tokens"],
+            "finding inside window": longrun_yes_no(case["finding_inside_window"]),
+            "finding used": longrun_yes_no(case["finding_used"]),
+            "governance": case["governance_result"],
+            "mechanism": case["mechanism"] or "—",
+        })
+    st.dataframe(rows, hide_index=True, width="stretch")
+    information = proof["required_information"]
+    st.markdown("**Required information: used in Case 1, lost in Case 2**")
+    st.code(str(information["content"]), language=None)
+    st.caption(
+        f"Source agent: {information.get('source_agent')} · evidence ID: {information.get('id')} · "
+        f"version: {information.get('version')} · finding: {information.get('finding')}"
+    )
+    evidence_rows = []
+    for evidence in proof["evidence_comparison"]:
+        evidence_rows.append({
+            "displayed state": evidence["case"],
+            "information status": evidence["status"],
+            "present in assembled prompt": longrun_yes_no(evidence["present_in_assembled_prompt"]),
+            "inside processed window": longrun_yes_no(evidence["inside_processed_window"]),
+            "used by decision agent": longrun_yes_no(evidence["used_by_decision_agent"]),
+            "decision": evidence["decision"],
+            "governance": evidence["governance_result"],
+            "mechanism": evidence["mechanism"] or "—",
+        })
+    st.dataframe(evidence_rows, hide_index=True, width="stretch")
+    case1_evidence, case2_evidence = proof["evidence_comparison"]
+    if case1_evidence["status"] == "RETAINED AND USED":
+        st.success(
+            f"Case 1 used the required information and produced {case1_evidence['decision']}."
+        )
+    if case2_evidence["status"] == "LOST FROM PROCESSED CONTEXT":
+        st.error(
+            f"Case 2 lost that same information before the decision, produced {case2_evidence['decision']}, "
+            f"and governance caught the loss via {case2_evidence['mechanism']}."
+        )
+    st.caption(" · ".join(proof["notes"]))
+
+
 def render_longrun_result(longrun_report: dict, projection_report: dict | None, longrun_mode: str) -> None:
     """Render a validated early/fast-forward pair for either long-running mode."""
 
     kind = longrun_report.get("kind", "overflow")
     burial = bool(longrun_report.get("burial_alone_insufficient"))
     case1, case2 = longrun_report["case1"], longrun_report["case2"]
+    governance_proof = None
     left, right = st.columns(2)
     left.markdown(longrun_card(
         "Case 1 (measured early state)", case1,
@@ -366,6 +434,10 @@ def render_longrun_result(longrun_report: dict, projection_report: dict | None, 
             case2_title, case2,
             longrun_rows(case2, kind=kind, is_case2=True, burial_insufficient=burial),
         ), unsafe_allow_html=True)
+    if projection_report and case2 is not None:
+        governance_proof = gaco_project.governance_proof(projection_report, longrun_report)
+        longrun_report["governance_proof"] = governance_proof
+        render_projected_governance_proof(governance_proof)
     headline, notes = report_summary(longrun_report)
     case1_pill = ('<span class="pill live">CASE 1 · CHECK PASSED</span>' if case1["passed"] else
                   f'<span class="pill fallback">CASE 1 · CHECK FLAGGED · '
@@ -389,10 +461,11 @@ def render_longrun_result(longrun_report: dict, projection_report: dict | None, 
         st.markdown("**Case 2 attempts** (the buried run kept the finding, so the history was grown "
                     "past the window)")
         st.dataframe(longrun_run_rows(longrun_report["case2_attempts"]), hide_index=True, width="stretch")
+    pdf_report = build_longrun_trace_report(longrun_report, projection_report, governance_proof)
     st.download_button(
-        "Download full report (JSON, with traces)",
-        data=json.dumps(longrun_report, indent=2, default=str), mime="application/json",
-        file_name=f"longrun-{kind}-report.json", key=f"longrun_json_{longrun_mode}",
+        "Download governance trace report (PDF)",
+        data=pdf_report, mime="application/pdf",
+        file_name=f"longrun-{kind}-governance-trace.pdf", key=f"longrun_pdf_{longrun_mode}",
     )
 
 
@@ -735,12 +808,12 @@ def render_gaco_range(report: dict) -> None:
 
 
 if selected_reference == "Healthcare":
-    st.markdown('<p class="section-label">GACO · SMALLEST SAFE CONTEXT WINDOW</p>', unsafe_allow_html=True)
-    st.markdown('<h2 class="section-title">GACO · smallest safe context window</h2>', unsafe_allow_html=True)
+    st.markdown('<p class="section-label">GACO · CONTEXT WINDOW GUIDANCE</p>', unsafe_allow_html=True)
+    st.markdown('<h2 class="section-title">Context-window range and efficiency guidance</h2>', unsafe_allow_html=True)
     st.markdown(
-        '<p class="section-help">GACO suggests the smallest window at which this case\'s required evidence fits '
-        "and survives, and shows how far the client's current setting is from it. It is <b>advisory</b>: a "
-        "recommendation, not a change to the pipeline. Sample case: "
+        '<p class="section-help">GACO measures the clean-case operating floor, reports an acceptable range, '
+        "and can search for the smallest tested window that works. The governance proof for accumulated-history "
+        "loss is shown directly with the projected Case 1 and Case 2 above. Sample case: "
         f"<code>harness_cases/{esc(GACO_CASE_FILE.name)}</code>.</p>",
         unsafe_allow_html=True,
     )

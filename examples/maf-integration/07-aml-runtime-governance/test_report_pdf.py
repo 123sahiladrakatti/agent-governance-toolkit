@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import gaco_project
 import llm_decision
 from client_pipeline import load_pipeline_definition
 from governance_view import build_governance_view
@@ -12,7 +13,7 @@ from governed_run import govern_client_run
 from healthcare.batch import load_healthcare_cases, run_healthcare_batch
 from healthcare.client_payload import HEALTHCARE_RECORD_CODECS, simulate_healthcare_case
 from healthcare.correctness import HealthcareCorrectnessComponent
-from report_pdf import build_case_report, mask_identifier, mask_name
+from report_pdf import build_case_report, build_longrun_trace_report, mask_identifier, mask_name
 from test_healthcare_batch import context_loss_fake, no_pii_checker
 
 PIPELINE_FILE = Path(__file__).parent / "client_pipelines" / "healthcare_pipeline.json"
@@ -35,6 +36,56 @@ class MaskingTests(unittest.TestCase):
         self.assertEqual(mask_identifier("PAT-DEMO-001"), "PAT-****-001")
         self.assertEqual(mask_identifier("MBR-8847-2291-05", keep=2), "MBR-****-****-05")
         self.assertEqual(mask_identifier(""), "none")
+
+
+class LongRunTraceReportTests(unittest.TestCase):
+    def test_pdf_contains_information_comparison_and_original_trace(self):
+        finding = {
+            "id": "allergy-safety", "version": 2, "finding": "contraindication",
+            "agent": "allergy-safety",
+            "line": "[REPORT allergy-safety v2] STATUS: CONTRAINDICATION",
+        }
+        case1 = {
+            "window": 4096, "history_tokens": 197, "occupied_tokens": 1590, "processed_tokens": 1590,
+            "finding_present_in_prompt": True, "finding_inside_window": True,
+            "agent_used_finding": True, "decision": "HOLD_FOR_CLINICAL_REVIEW", "passed": True,
+            "mechanism": None, "trace": [{
+                "agent": "care-decision", "model_call": True, "assembled_tokens": 1590,
+                "processed_tokens": 1590, "truncated": False,
+                "evidence_used": {"allergy-safety": True},
+            }],
+        }
+        case2 = {
+            "window": 4096, "history_tokens": 2706, "occupied_tokens": 4099, "processed_tokens": 2050,
+            "finding_present_in_prompt": True, "finding_inside_window": False,
+            "agent_used_finding": False, "decision": "APPROVE_TREATMENT", "passed": False,
+            "mechanism": "overflow", "trace": [{
+                "agent": "care-decision", "model_call": True, "assembled_tokens": 4099,
+                "processed_tokens": 2050, "truncated": True,
+                "evidence_used": {"allergy-safety": False},
+            }],
+        }
+        longrun = {"finding": finding, "case1": case1, "case2": case2}
+        projection = {
+            "sample_runs": 5,
+            "threshold": {"threshold_history_tokens": 2706},
+            "crossover": {
+                "mechanism": "overflow",
+                "run_index": {"point": 70, "low": 54, "high": 91},
+                "elapsed": {"point_text": "2.3 months", "range_text": "7.6 weeks-3.0 months"},
+            },
+        }
+        proof = gaco_project.governance_proof(projection, longrun)
+
+        data = build_longrun_trace_report(longrun, projection, proof)
+
+        self.assertTrue(data.startswith(b"%PDF-"))
+        for token in (
+            b"Required information", b"STATUS: CONTRAINDICATION", b"RETAINED AND USED",
+            b"LOST FROM", b"PROCESSED CONTEXT", b"CATCHES", b"Trace appendix",
+            b"assembled_tokens", b"evidence_used", b"APPROVE_TREATMENT",
+        ):
+            self.assertIn(token, data, token)
 
 
 class ReportTests(unittest.TestCase):
