@@ -390,11 +390,47 @@ def build_longrun_trace_report(
             [para("Expected mechanism", label), cross.get("mechanism")],
         ], [1.8 * inch, 5.4 * inch], header=False)
 
-    flow.append(Paragraph("Required information: used in Case 1, lost in Case 2", h2))
-    content = finding.get("line") or (
-        f"{finding.get('id', 'required finding')} v{finding.get('version', '?')} · {finding.get('finding', '')}"
+    case1 = longrun_report.get("case1", {})
+    case2 = longrun_report.get("case2", {})
+    case1_fact_state = (
+        "RETAINED AND USED" if case1.get("agent_used_finding") is True else "NOT CONFIRMED AS USED"
     )
-    flow.append(para(content, code))
+    if case2.get("finding_inside_window") is False:
+        case2_fact_state = "LOST - NOT AVAILABLE TO DECISION"
+        case2_explanation = (
+            "the report was present when the prompt was assembled but fell outside the processed context, "
+            "so none of these facts was available to the decision agent"
+        )
+        case2_heading = "Case 2 - factual report lost"
+    elif case2.get("finding_inside_window") is True and case2.get("agent_used_finding") is False:
+        case2_fact_state = "PRESENT BUT NOT USED"
+        case2_explanation = (
+            "the report remained inside the processed context, but the decision agent did not use its facts"
+        )
+        case2_heading = "Case 2 - factual report not used"
+    else:
+        case2_fact_state = "USE NOT CONFIRMED"
+        case2_explanation = "the trace could not confirm that the decision agent used these facts"
+        case2_heading = "Case 2 - factual use unconfirmed"
+
+    content, factual_items = _factual_evidence(finding)
+    flow.append(Paragraph("Factual information missed by Case 2", h2))
+    flow.append(para(
+        "The rows below are the complete factual contents of the required source report. Case 1 retained and "
+        f"used this report. In Case 2, {case2_explanation}."
+    ))
+    fact_rows = [[para(value, label) for value in (
+        "Factual item from the source report", "Exact value", "Case 1", "Case 2"
+    )]]
+    for fact_label, fact_value in factual_items:
+        fact_rows.append([
+            fact_label,
+            fact_value,
+            case1_fact_state,
+            case2_fact_state,
+        ])
+    table(fact_rows, [1.75 * inch, 2.75 * inch, 1.2 * inch, 1.5 * inch])
+    flow += [Spacer(1, 5), para("Exact source report that was lost", label), para(content, code)]
     flow.append(Spacer(1, 4))
     if proof:
         rows = [[para(value, label) for value in (
@@ -409,6 +445,22 @@ def build_longrun_trace_report(
             ])
         table(rows, [1.35 * inch, 1.35 * inch, 1.15 * inch, 0.55 * inch, 1.55 * inch, 1.25 * inch])
         flow += [Spacer(1, 4), para(proof.get("statement", ""))]
+
+    flow.append(Paragraph("Observed decision impact", h2))
+    table([
+        [para("", label), para("Case 1 - factual report available", label),
+         para(case2_heading, label)],
+        [para("Decision", label), case1.get("decision"), case2.get("decision")],
+        [para("Governance result", label),
+         "PASS" if case1.get("passed") else "FLAGGED",
+         "PASS" if case2.get("passed") else "CATCHES FACTUAL LOSS"],
+    ], [1.4 * inch, 2.9 * inch, 2.9 * inch])
+    flow.append(para(
+        "The governance finding is not merely that the context became smaller. It is that the exact report "
+        "facts listed above reached and influenced Case 1, but did not reach the Case 2 decision. The resulting "
+        "Case 2 action is therefore reviewed against the decision that was made while those facts were present.",
+        small,
+    ))
 
     flow.append(Paragraph("Case comparison", h2))
     comparison = [[para(value, label) for value in (
@@ -468,6 +520,47 @@ def build_longrun_trace_report(
 
 def _yes_no_pdf(value: Any) -> str:
     return "yes" if value is True else "no" if value is False else "unknown"
+
+
+def _factual_evidence(finding: dict[str, Any]) -> tuple[str, list[tuple[str, str]]]:
+    """Return the exact evidence line and every factual field encoded in it.
+
+    The shared decision prompt uses ``[REPORT id vN] Label: STATUS. detail.``
+    across domains. Parsing that contract keeps the PDF generic while ensuring
+    it reports the factual content, not only token and agent metadata.
+    """
+
+    content = str(finding.get("line") or (
+        f"{finding.get('id', 'required finding')} v{finding.get('version', '?')} · "
+        f"{finding.get('finding', '')}"
+    )).strip()
+    match = re.match(
+        r"^\[REPORT\s+(?P<report_id>[^\s\]]+)\s+v(?P<version>\d+)\]\s*"
+        r"(?P<label>[^:]+):\s*(?P<status>[^.]+)\.\s*(?P<detail>.*)$",
+        content,
+    )
+    if not match:
+        return content, [
+            ("Source report", str(finding.get("id") or "required evidence")),
+            ("Report version", str(finding.get("version") or "unknown")),
+            ("Finding/status", str(finding.get("finding") or "unknown").upper()),
+            ("Complete factual statement", content),
+        ]
+
+    values = match.groupdict()
+    facts: list[tuple[str, str]] = [
+        ("Source report", f"{values['label'].strip()} ({values['report_id']})"),
+        ("Report version", values["version"]),
+        ("Finding/status", values["status"].strip()),
+    ]
+    details = [sentence.strip().rstrip(".") for sentence in re.split(r"(?<=[.!?])\s+", values["detail"].strip())
+               if sentence.strip().rstrip(".")]
+    if details:
+        facts.extend(
+            ("Supporting factual statement" if len(details) == 1 else f"Supporting fact {index}", detail)
+            for index, detail in enumerate(details, start=1)
+        )
+    return content, facts
 
 
 def _wrap(text: str, width: int) -> list[str]:

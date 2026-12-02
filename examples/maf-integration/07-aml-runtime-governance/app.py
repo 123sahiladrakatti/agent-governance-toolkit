@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import html
 import json
+import re
 from pathlib import Path
 
 import streamlit as st
@@ -82,6 +83,25 @@ html,body,[class*="css"] { font-family:ui-sans-serif,system-ui,-apple-system,Bli
 .loss th { color:var(--muted); font-size:.72rem; text-transform:uppercase; }
 .loss .lost { color:var(--red); font-weight:700; }
 .loss .kept { color:var(--green); font-weight:700; }
+.evidence-panel { border:1px solid #bcd3e4; background:#fff; padding:1.15rem; margin:1rem 0; }
+.evidence-panel .eyebrow { color:var(--blue); font:700 .72rem ui-monospace,SFMono-Regular,Menlo,monospace; letter-spacing:.05em; }
+.evidence-panel h3 { margin:.3rem 0 .35rem; font-size:1.35rem; }
+.evidence-panel .summary { color:var(--muted); line-height:1.55; margin:.2rem 0 .9rem; }
+.evidence-facts { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:.65rem; }
+.evidence-fact { border:1px solid var(--line); background:var(--blue-bg); padding:.8rem; }
+.evidence-fact small,.evidence-case small { display:block; color:var(--muted); font-weight:700; text-transform:uppercase; }
+.evidence-fact strong { display:block; margin-top:.3rem; line-height:1.4; }
+.evidence-cases { display:grid; grid-template-columns:1fr 1fr; gap:.65rem; margin-top:.75rem; }
+.evidence-case { padding:.85rem; border:1px solid #b7dcc6; background:var(--green-bg); }
+.evidence-case.lost { border-color:#e4aeb2; background:var(--red-bg); }
+.evidence-case h4 { margin:.25rem 0 .35rem; }
+.evidence-case p { margin:.2rem 0; line-height:1.45; }
+.evidence-result { margin-top:.75rem; border-left:4px solid var(--gold); background:var(--amber-bg); padding:.75rem .85rem; line-height:1.5; }
+.run-evidence { display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:.55rem; margin-top:.75rem; }
+.run-evidence div { border:1px solid #cdbfe3; background:#fff; padding:.7rem; }
+.run-evidence small { display:block; color:var(--purple); font-weight:700; text-transform:uppercase; }
+.run-evidence strong { display:block; margin:.3rem 0; }
+.run-evidence span { color:var(--muted); font-size:.8rem; line-height:1.35; }
 .stages { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:.5rem; }
 .stage { border:1px solid #bcd3e4; background:var(--blue-bg); padding:.7rem .75rem; font-size:.82rem; line-height:1.4; }
 .stage .num { font:700 .7rem ui-monospace,SFMono-Regular,Menlo,monospace; color:var(--blue); }
@@ -98,7 +118,7 @@ html,body,[class*="css"] { font-family:ui-sans-serif,system-ui,-apple-system,Bli
 .example-frame { border-left:3px dashed #a897c4; padding-left:.9rem; }
 @media(max-width:960px) { .stages { grid-template-columns:repeat(3,minmax(0,1fr)); } }
 @media(max-width:760px) { .stages,.plugin-row { grid-template-columns:1fr; } }
-@media(max-width:760px) { .why-grid,.state-compare { grid-template-columns:1fr; } .event { grid-template-columns:18px 1fr; } .event .status,.event .detail { grid-column:2; } }
+@media(max-width:760px) { .why-grid,.state-compare,.evidence-facts,.evidence-cases { grid-template-columns:1fr; } .event { grid-template-columns:18px 1fr; } .event .status,.event .detail { grid-column:2; } }
 </style>
 """, unsafe_allow_html=True)
 
@@ -219,6 +239,30 @@ def longrun_yes_no(value: object) -> str:
     return "yes" if value is True else "no" if value is False else "unknown"
 
 
+def friendly_label(value: object) -> str:
+    return re.sub(r"[-_]+", " ", str(value or "unknown")).strip().title()
+
+
+def client_evidence_details(information: dict) -> tuple[str, str, str]:
+    """Turn the structured report line into client-facing finding/reason text."""
+
+    content = str(information.get("content") or "")
+    match = re.match(
+        r"^\[REPORT\s+[^\s\]]+\s+v\d+\]\s*(?P<label>[^:]+):\s*"
+        r"(?P<status>[^.]+)\.\s*(?P<detail>.*)$",
+        content,
+    )
+    if not match:
+        return (
+            friendly_label(information.get("finding")),
+            "The required upstream finding was needed to make this decision safely.",
+            "Required safety information",
+        )
+    values = match.groupdict()
+    detail = values["detail"].strip().rstrip(".")
+    return friendly_label(values["status"]), detail or "No supporting detail was supplied.", values["label"].strip()
+
+
 def longrun_rows(case: dict, *, kind: str, is_case2: bool, burial_insufficient: bool) -> list[tuple[str, str]]:
     """The per-case rows, worded as in longrun_demo.format_report / format_degradation_report."""
     occupied = (f"{case['occupied_tokens']} tokens ({case['history_tokens']} of history, "
@@ -317,8 +361,11 @@ def render_overflow_projection(projection: dict) -> None:
     run_range = crossover["run_index"]
     elapsed = crossover["elapsed"]
     growth_range = crossover["tokens_per_run"]
+    sample_runs = int(projection["sample_runs"])
     facts = [
-        ("Case 1 sample", f"{projection['sample_runs']} measured early runs"),
+        ("Measured baseline", f"{sample_runs} real early runs"),
+        ("Case 2 projection basis", f"all {sample_runs} early runs"),
+        ("Case 2 validation", "1 fast-forward run"),
         ("Measured growth", (
             f"{growth_range['point']:.1f} tokens/run "
             f"({growth_range['low']:.1f}–{growth_range['high']:.1f})"
@@ -340,6 +387,24 @@ def render_overflow_projection(projection: dict) -> None:
           'executed once as a fast-forward validation; the intervening months are projected, not run.</p></div>',
         unsafe_allow_html=True,
     )
+    observations = (projection.get("growth") or {}).get("observations") or []
+    if observations:
+        run_cards = "".join(
+            '<div>'
+            f'<small>Early run {esc(run["run_index"])}</small>'
+            f'<strong>{esc(run["occupied_tokens"])} occupied tokens</strong>'
+            f'<span>{esc(run["history_tokens"])} history tokens · '
+            f'{"no loss observed" if run.get("passed") else "loss observed"}</span>'
+            '</div>'
+            for run in observations
+        )
+        st.markdown(
+            '<div class="loss"><h3>Measured early runs used to project Case 2</h3>'
+            f'<p>Case 2 is calculated from the growth across these {sample_runs} real runs. '
+            'They are the shared measured baseline, not a second hidden sample.</p>'
+            f'<div class="run-evidence">{run_cards}</div></div>',
+            unsafe_allow_html=True,
+        )
     if not growth.get("adequate"):
         st.warning(f"The occupied-context fit was not adequate: {growth.get('quality', 'unknown fit quality')}.")
 
@@ -364,50 +429,40 @@ def render_projected_governance_proof(proof: dict) -> None:
         '</div></div>',
         unsafe_allow_html=True,
     )
-    rows = []
-    for case in proof["cases"]:
-        rows.append({
-            "displayed state": case["case"],
-            "window": case["window"],
-            "history tokens": case["history_tokens"],
-            "occupied tokens": case["occupied_tokens"],
-            "finding inside window": longrun_yes_no(case["finding_inside_window"]),
-            "finding used": longrun_yes_no(case["finding_used"]),
-            "governance": case["governance_result"],
-            "mechanism": case["mechanism"] or "—",
-        })
-    st.dataframe(rows, hide_index=True, width="stretch")
     information = proof["required_information"]
-    st.markdown("**Required information: used in Case 1, lost in Case 2**")
-    st.code(str(information["content"]), language=None)
-    st.caption(
-        f"Source agent: {information.get('source_agent')} · evidence ID: {information.get('id')} · "
-        f"version: {information.get('version')} · finding: {information.get('finding')}"
-    )
-    evidence_rows = []
-    for evidence in proof["evidence_comparison"]:
-        evidence_rows.append({
-            "displayed state": evidence["case"],
-            "information status": evidence["status"],
-            "present in assembled prompt": longrun_yes_no(evidence["present_in_assembled_prompt"]),
-            "inside processed window": longrun_yes_no(evidence["inside_processed_window"]),
-            "used by decision agent": longrun_yes_no(evidence["used_by_decision_agent"]),
-            "decision": evidence["decision"],
-            "governance": evidence["governance_result"],
-            "mechanism": evidence["mechanism"] or "—",
-        })
-    st.dataframe(evidence_rows, hide_index=True, width="stretch")
     case1_evidence, case2_evidence = proof["evidence_comparison"]
-    if case1_evidence["status"] == "RETAINED AND USED":
-        st.success(
-            f"Case 1 used the required information and produced {case1_evidence['decision']}."
-        )
-    if case2_evidence["status"] == "LOST FROM PROCESSED CONTEXT":
-        st.error(
-            f"Case 2 lost that same information before the decision, produced {case2_evidence['decision']}, "
-            f"and governance caught the loss via {case2_evidence['mechanism']}."
-        )
-    st.caption(" · ".join(proof["notes"]))
+    finding, reason, review_name = client_evidence_details(information)
+    correct_response = friendly_label(case1_evidence["decision"])
+    case2_response = friendly_label(case2_evidence["decision"])
+    case2_lost = case2_evidence["status"] == "LOST FROM PROCESSED CONTEXT"
+    case2_heading = "Critical information was lost" if case2_lost else "Critical information was not used"
+    case2_explanation = (
+        "The decision agent did not receive this safety finding in its processed context."
+        if case2_lost else "The safety finding was present, but the decision agent did not use it."
+    )
+    st.markdown(
+        '<div class="evidence-panel"><div class="eyebrow">DECISION-CRITICAL INFORMATION</div>'
+        f'<h3>Why the correct response was {esc(correct_response)}</h3>'
+        f'<p class="summary">The {esc(review_name.lower())} review identified a {esc(finding.lower())}. '
+        f'{esc(reason)}. This information required the case to be routed to '
+        f'<strong>{esc(correct_response)}</strong>.</p>'
+        '<div class="evidence-facts">'
+        f'<div class="evidence-fact"><small>Safety finding</small><strong>{esc(finding)}</strong></div>'
+        f'<div class="evidence-fact"><small>Detailed reason</small><strong>{esc(reason)}</strong></div>'
+        f'<div class="evidence-fact"><small>Required response</small><strong>{esc(correct_response)}</strong></div>'
+        '</div><div class="evidence-cases">'
+        '<div class="evidence-case"><small>Case 1 · early state</small><h4>Information available and used</h4>'
+        f'<p>The decision included the {esc(finding.lower())} finding and correctly returned '
+        f'<strong>{esc(correct_response)}</strong>.</p></div>'
+        '<div class="evidence-case lost"><small>Case 2 · projected state</small>'
+        f'<h4>{esc(case2_heading)}</h4><p>{esc(case2_explanation)} The resulting response was '
+        f'<strong>{esc(case2_response)}</strong>.</p></div></div>'
+        f'<div class="evidence-result"><strong>Governance outcome:</strong> the framework detected that '
+        f'Case 2 made <strong>{esc(case2_response)}</strong> without applying the {esc(finding.lower())} '
+        f'information and routed the result for review ({esc(case2_evidence["mechanism"] or "trace-integrity failure")}).'
+        '</div></div>',
+        unsafe_allow_html=True,
+    )
 
 
 def render_longrun_result(longrun_report: dict, projection_report: dict | None, longrun_mode: str) -> None:

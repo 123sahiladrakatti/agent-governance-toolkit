@@ -43,7 +43,10 @@ class LongRunTraceReportTests(unittest.TestCase):
         finding = {
             "id": "allergy-safety", "version": 2, "finding": "contraindication",
             "agent": "allergy-safety",
-            "line": "[REPORT allergy-safety v2] STATUS: CONTRAINDICATION",
+            "line": (
+                "[REPORT allergy-safety v2] Allergy safety: CONTRAINDICATION. "
+                "Amoxicillin conflicts with the recorded allergy (penicillin)."
+            ),
         }
         case1 = {
             "window": 4096, "history_tokens": 197, "occupied_tokens": 1590, "processed_tokens": 1590,
@@ -81,7 +84,8 @@ class LongRunTraceReportTests(unittest.TestCase):
 
         self.assertTrue(data.startswith(b"%PDF-"))
         for token in (
-            b"Required information", b"STATUS: CONTRAINDICATION", b"RETAINED AND USED",
+            b"Factual information missed", b"Finding/status", b"CONTRAINDICATION",
+            b"Amoxicillin conflicts with the recorded allergy", b"penicillin", b"RETAINED AND USED",
             b"LOST FROM", b"PROCESSED CONTEXT", b"CATCHES", b"Trace appendix",
             b"assembled_tokens", b"evidence_used", b"APPROVE_TREATMENT",
         ):
