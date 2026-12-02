@@ -18,7 +18,14 @@ from client_pipeline import ClientPipelineError, load_pipeline_definition
 import gaco
 import gaco_project
 from instrumentation import case_json_for, load_harness
-from longrun_demo import report_summary, run_degradation_demo, run_projected_overflow_demo
+from longrun_demo import (
+    default_trajectory_sizes,
+    loss_trajectory,
+    report_summary,
+    run_degradation_demo,
+    run_projected_overflow_demo,
+    trajectory_summary,
+)
 from report_pdf import build_longrun_trace_report
 
 
@@ -677,6 +684,182 @@ if selected_reference == "Healthcare":
                 else:
                     render_longrun_result(longrun_report, projection_report, longrun_mode)
 
+# --------------------------------------------------------------------------- validation: where the context was lost
+TRAJECTORY_CSS = (
+    "<style>"
+    ".traj-row { display:grid; grid-template-columns:150px 1fr 96px; gap:.6rem; align-items:center; margin:.45rem 0; font-size:.8rem; }"
+    ".traj-row .who { color:var(--muted); font:700 .7rem ui-monospace,SFMono-Regular,Menlo,monospace; }"
+    ".traj-track { position:relative; height:26px; background:#fff; border:1px solid var(--line); }"
+    ".traj-window { position:absolute; top:-4px; bottom:-4px; right:0; border:2px dashed var(--blue); }"
+    ".traj-kept { position:absolute; top:0; bottom:0; background:var(--green-bg); }"
+    ".traj-dropped { position:absolute; top:0; bottom:0; background:repeating-linear-gradient(45deg,var(--red-bg) 0 6px,#f6d3d6 6px 12px); }"
+    ".traj-edge { position:absolute; top:-6px; bottom:-6px; width:2px; background:var(--ink); }"
+    ".traj-marker { position:absolute; top:3px; width:18px; height:18px; margin-left:-9px; border-radius:50%; border:2px solid #fff; }"
+    ".traj-marker.in { background:var(--green); } .traj-marker.out { background:var(--red); } .traj-marker.unknown { background:var(--gold); }"
+    ".traj-row .traj-tag { text-align:center; } .traj-row.crossover .traj-track { outline:2px solid var(--red); outline-offset:3px; }"
+    ".loss tr.crossover td { background:var(--red-bg); }"
+    "@media(max-width:760px) { .traj-row { grid-template-columns:1fr; } }"
+    "</style>"
+)
+
+
+def trajectory_check(point: dict) -> str:
+    if point["passed"]:
+        return "PASS"
+    if point["mechanism"] in ("overflow", "degradation"):
+        return "CATCHES LOSS"
+    return f"FLAGGED ({point['category'] or point['mechanism'] or 'indeterminate'})"
+
+
+def trajectory_table(trajectory: dict) -> str:
+    """One row per real run; the crossover row is highlighted."""
+
+    def yes_no(value: object) -> str:
+        css = "kept" if value is True else "lost" if value is False else ""
+        return f'<span class="{css}">{esc(longrun_yes_no(value))}</span>'
+
+    head = ("<tr><th>#</th><th>history tokens</th><th>occupied tokens</th><th>window</th>"
+            "<th>finding at token / kept from</th><th>finding inside window?</th><th>agent used finding?</th>"
+            "<th>check</th><th>mechanism</th></tr>")
+    rows = []
+    for i, p in enumerate(trajectory["points"]):
+        crossover = i == trajectory["crossover_index"]
+        check = trajectory_check(p)
+        check_css = "kept" if p["passed"] else "lost"
+        position = (f"{p['finding_position_tokens'] if p['finding_position_tokens'] is not None else '?'} / "
+                    f"{p['kept_from_tokens'] if p['kept_from_tokens'] is not None else '?'}")
+        rows.append(
+            f'<tr class="{"crossover" if crossover else ""}"><td>{i + 1}{" · CROSSOVER" if crossover else ""}</td>'
+            f"<td>{esc(p['history_tokens'])} (~run {esc(p['history_runs'])})</td>"
+            f"<td>{esc(p['occupied_tokens'])}</td><td>{esc(p['window'])}</td><td>{esc(position)}</td>"
+            f"<td>{yes_no(p['finding_inside_window'])}</td><td>{yes_no(p['agent_used_finding'])}</td>"
+            f'<td><span class="{check_css}">{esc(check)}</span></td><td>{esc(p["mechanism"] or "-")}</td></tr>'
+        )
+    return f"<table>{head}{''.join(rows)}</table>"
+
+
+def trajectory_bars(trajectory: dict) -> str:
+    """Each run's assembled prompt, right-aligned (newest tokens on the right), against the window.
+
+    Scale: one shared token axis so every row is comparable. Green = tokens the runtime processed,
+    hatched red = tokens it dropped from the front, black edge = the measured kept-window boundary,
+    dashed outline = the configured window, dot = where the required finding starts.
+    """
+
+    points = trajectory["points"]
+    scale = max([trajectory["window"], *(p["occupied_tokens"] or 0 for p in points)]) or 1
+
+    def pct(tokens: float) -> float:
+        return max(0.0, min(100.0, tokens / scale * 100))
+
+    rows = []
+    for i, p in enumerate(points):
+        occupied = p["occupied_tokens"] or 0
+        front = scale - occupied                      # token-axis position of the prompt's first token
+        parts = [f'<div class="traj-window" style="width:{pct(trajectory["window"]):.2f}%"></div>']
+        kept_from = p["kept_from_tokens"]
+        if kept_from is not None:
+            if kept_from > 0:
+                parts.append(f'<div class="traj-dropped" style="left:{pct(front):.2f}%;width:{pct(kept_from):.2f}%"></div>')
+            parts.append(f'<div class="traj-kept" style="left:{pct(front + kept_from):.2f}%;'
+                         f'width:{pct(occupied - kept_from):.2f}%"></div>')
+            parts.append(f'<div class="traj-edge" style="left:{pct(front + kept_from):.2f}%"></div>')
+        inside = p["finding_inside_window"]
+        state = "in" if inside is True else "out" if inside is False else "unknown"
+        if p["finding_position_tokens"] is not None:
+            parts.append(f'<div class="traj-marker {state}" title="required finding at token '
+                         f'{esc(p["finding_position_tokens"])}" style="left:{pct(front + p["finding_position_tokens"]):.2f}%"></div>')
+        tag = ('<span class="pill live">IN CONTEXT</span>' if state == "in" else
+               '<span class="pill llm" style="color:var(--red);background:var(--red-bg);border-color:#e4aeb2">EVICTED</span>'
+               if state == "out" else '<span class="pill fallback">UNKNOWN</span>')
+        rows.append(
+            f'<div class="traj-row{" crossover" if i == trajectory["crossover_index"] else ""}">'
+            f'<div class="who">{esc(p["history_tokens"])} TOKENS · ~RUN {esc(p["history_runs"])}</div>'
+            f'<div class="traj-track">{"".join(parts)}</div><div class="traj-tag">{tag}</div></div>'
+        )
+    legend = ('<p style="font-size:.8rem;color:var(--muted)">Newest tokens on the right. '
+              '<b style="color:var(--green)">Green</b>: tokens the runtime processed · '
+              '<b style="color:var(--red)">hatched red</b>: tokens dropped from the front · black edge: measured '
+              'kept-window boundary · dashed box: configured window · dot: where the required finding starts.</p>')
+    return "".join(rows) + legend
+
+
+if selected_reference == "Healthcare" and longrun_case is not None:
+    st.markdown('<p class="section-label">VALIDATION · WHERE THE CONTEXT WAS LOST</p>', unsafe_allow_html=True)
+    st.markdown('<h2 class="section-title">Watch the required finding get pushed out of the window</h2>',
+                unsafe_allow_html=True)
+    st.markdown(
+        '<p class="section-help">A sweep of real runs at one fixed window, each with more accumulated history '
+        "piled on top of the required finding. For every run it shows where the finding sits in the context, "
+        "where the kept window begins, whether the agent used the finding, and whether the governance check "
+        "passed, so you can see the mechanism behind the loss as well as the outcome.</p>",
+        unsafe_allow_html=True,
+    )
+    traj_cfg = dict(longrun_case["harness"].get("longrun_demo", {}))
+    if traj_cfg.get("window") is None:
+        st.warning("Set window in harness.longrun_demo of the client pipeline JSON to run the validation sweep.")
+    else:
+        traj_cols = st.columns([1, 3])
+        traj_window = int(traj_cols[0].number_input(
+            "Window (tokens)", min_value=1, value=int(traj_cfg["window"]), step=1, key="traj_window",
+        ))
+        try:
+            traj_default = ", ".join(str(s) for s in default_trajectory_sizes(traj_cfg, traj_window))
+        except (RuntimeError, ValueError, KeyError) as exc:
+            traj_default = ""
+            st.warning(f"No default sweep sizes: {exc}")
+        traj_sizes_text = traj_cols[1].text_input(
+            "Accumulated-history sizes (tokens, ascending)", value=traj_default, key=f"traj_sizes_{traj_window}",
+            help="Defaults run from harness.longrun_demo.early_tokens up past the window.",
+        )
+        try:
+            traj_sizes = [int(s) for s in traj_sizes_text.replace(" ", "").split(",") if s]
+        except ValueError:
+            traj_sizes = []
+        st.caption(
+            f"{len(traj_sizes)} real runs of {longrun_case['harness']['model']['name']} via Ollama (15-60s+ each). "
+            "Results are cached until you run the sweep again."
+        )
+        if st.button("Run validation sweep", key="traj_run"):
+            st.session_state.pop("loss_trajectory", None)
+            if not traj_sizes or traj_sizes != sorted(set(traj_sizes)) or traj_sizes[0] <= 0:
+                st.session_state.loss_trajectory = {
+                    "error": "enter positive, strictly ascending token counts separated by commas"}
+            else:
+                with st.spinner(f"Validation sweep: {len(traj_sizes)} real Ollama runs in progress"):
+                    try:
+                        trajectory = loss_trajectory(
+                            longrun_case, traj_window, traj_sizes, harness=load_harness(longrun_case),
+                        )
+                    except Exception as exc:  # UI boundary: Ollama down, config errors, etc. -> message, not traceback
+                        st.session_state.loss_trajectory = {"error": f"{type(exc).__name__}: {exc}"}
+                    else:
+                        st.session_state.loss_trajectory = {"trajectory": trajectory}
+        traj_state = st.session_state.get("loss_trajectory")
+        if traj_state and traj_state.get("error"):
+            st.error(f"The validation sweep could not run: {traj_state['error']}")
+        elif traj_state:
+            trajectory = traj_state["trajectory"]
+            traj_headline, traj_notes = trajectory_summary(trajectory)
+            if (trajectory["window"], [p["history_target"] for p in trajectory["points"]]) != (traj_window, traj_sizes):
+                st.caption(f"Showing the last sweep (window {trajectory['window']}, sizes "
+                           f"{', '.join(str(p['history_target']) for p in trajectory['points'])}); "
+                           "run the sweep again to use the inputs above.")
+            finding = trajectory["finding"]
+            st.markdown(
+                TRAJECTORY_CSS
+                + f'<div class="loss"><h3>Trajectory · required finding {esc(finding["id"])} '
+                f'v{esc(finding["version"])} ({esc(finding["finding"])})</h3>'
+                + trajectory_table(trajectory)
+                + '<h3 style="margin-top:1rem">Eviction as history grows</h3>'
+                + trajectory_bars(trajectory)
+                + f'<p style="margin-top:.8rem"><b>{esc(traj_headline)}</b></p>'
+                '<p><span class="pill">ACCELERATED SIMULATION</span><span class="pill fallback">MEASURED-ONLY</span>'
+                f'<span class="pill llm">{esc(len(trajectory["points"]))} REAL RUNS · {esc(trajectory["model"])}</span></p>'
+                f'<ul>{"".join(f"<li>{esc(n)}</li>" for n in traj_notes)}</ul></div>',
+                unsafe_allow_html=True,
+            )
+
 # --------------------------------------------------------------------------- GACO window suggestion (healthcare)
 GACO_CASE_FILE = Path(__file__).parent / "harness_cases" / "healthcare_contraindication.json"
 GACO_SAVED_REPORT = Path(__file__).parent / "gaco_report.json"
@@ -829,29 +1012,7 @@ def render_gaco_range(report: dict) -> None:
         f'<p>{esc(gaco.format_range(report))}</p></div>',
         unsafe_allow_html=True,
     )
-    st.dataframe([{
-        "bound": "Recommended lower limit",
-        "tokens": recommended_lower,
-        "source": report["lower_source"],
-        "status": "EXACT · MEASURED",
-    }, {
-        "bound": "Recommended upper limit",
-        "tokens": recommended_upper,
-        "source": "floor + configured output-room headroom",
-        "status": "SELECTABLE RANGE LIMIT",
-    }], hide_index=True, width="stretch")
-    if recommended_upper > recommended_lower:
-        chosen = st.slider(
-            "Choose a context-window value from the recommended range",
-            min_value=recommended_lower,
-            max_value=recommended_upper,
-            value=recommended_lower,
-            step=1,
-            key=f"gaco_range_choice_{recommended_lower}_{recommended_upper}",
-        )
-    else:
-        chosen = recommended_lower
-        st.info(f"Only one selectable value is available: {chosen} tokens.")
+    chosen = recommended_lower
     st.success(
         f"Selected context window: {chosen} tokens. This is advisory; GACO has not changed the model or pipeline."
     )

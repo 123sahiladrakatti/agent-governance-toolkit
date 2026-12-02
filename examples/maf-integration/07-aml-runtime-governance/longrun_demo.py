@@ -198,6 +198,32 @@ def classify_mechanism(trace: list[dict[str, Any]], finding_id: str | None = Non
 
 
 # ---------------------------------------------------------------- the demo
+def _finding_position(record: Mapping[str, Any], finding: Mapping[str, Any], harness: Harness) -> dict[str, Any]:
+    """Token offsets, from the front of the assembled prompt, of the finding and of the kept window.
+
+    The runtime keeps the tail on overflow, so the kept (processed) window is
+    ``[assembled - processed, assembled)``. The finding's offset is ``assembled - count(prompt[finding:])``:
+    the same suffix count instrumentation uses for ``evidence_in_kept_window_estimate``, so
+    ``finding_position_tokens >= kept_from_tokens`` agrees with that estimate exactly. Measured-only:
+    this is the assembled prompt and the runtime's processed-token count, not the model-visible prompt.
+    """
+
+    rendered = record.get("assembled_prompt")
+    assembled, processed = record.get("assembled_tokens"), record.get("processed_tokens")
+    position = kept_from = None
+    if rendered and assembled is not None:
+        fmt = harness.config["evidence_formats"][harness.agent(finding["agent"]).evidence_format]
+        match = next((m for m in re.finditer(fmt["pattern"], rendered, re.M) if m["id"] == finding["id"]), None)
+        if match is not None:
+            position = assembled - harness.count(rendered[match.start():])
+    if assembled is not None and processed is not None:
+        if record.get("truncated") is False:
+            kept_from = 0
+        elif harness.observability.get("truncation_policy") == "keep_tail":
+            kept_from = max(assembled - processed, 0)
+    return {"finding_position_tokens": position, "kept_from_tokens": kept_from}
+
+
 def _case(case_json, window, context, finding, harness) -> dict[str, Any]:
     trace, verdict = run_case(
         case_json, window,
@@ -207,6 +233,7 @@ def _case(case_json, window, context, finding, harness) -> dict[str, Any]:
     record = next((r for r in trace if r.get("agent") == finding["agent"]), {})
     fid = finding["id"]
     return {
+        **_finding_position(record, finding, harness),
         "placement": context["placement"],
         "depth": context.get("depth"),
         "tokens_after_finding": context.get("tokens_after_finding"),
@@ -311,6 +338,142 @@ def run_projected_overflow_demo(
         "projected_history_target": projected_size,
         "model": harness.model["name"],
     }
+
+
+# ---------------------------------------------------------------- loss trajectory
+TRAJECTORY_PLACEMENT = "overflowed"   # newer history piles on top of the finding, as in the projected demo
+
+
+def default_trajectory_sizes(demo_config: Mapping[str, Any], window: int, steps: int = 5) -> list[int]:
+    """Ascending history sizes for ``loss_trajectory``, from ``harness.longrun_demo``.
+
+    Uses ``trajectory_sizes`` when the harness declares it; otherwise ``steps`` evenly spaced sizes
+    from ``early_tokens`` up past the window (1.25x), so the sweep can cross the eviction point.
+    """
+
+    if demo_config.get("trajectory_sizes"):
+        return sorted({int(s) for s in demo_config["trajectory_sizes"]})
+    if demo_config.get("early_tokens") is None:
+        raise HarnessConfigError("harness.longrun_demo is missing early_tokens (or trajectory_sizes)")
+    start = int(demo_config["early_tokens"])
+    stop = max(int(window * 1.25), start + steps)
+    return sorted({start, *(start + round((stop - start) * i / (steps - 1) / 10) * 10 for i in range(1, steps))})
+
+
+def loss_trajectory(
+    case_json: Mapping[str, Any],
+    window: int,
+    sizes: list[int],
+    *,
+    harness: Harness | None = None,
+) -> dict[str, Any]:
+    """Sweep accumulated-history sizes at one fixed window and record where the finding sits in each run.
+
+    Every point is a real ``run_case`` run (through ``_case``) with ``size`` tokens of synthesized
+    history placed after the finding. Nothing is interpolated or invented. ``crossover_index`` is
+    the first point whose check fails after at least one passing point, or None if the baseline
+    already fails or no point fails.
+    """
+
+    harness = harness or load_harness(case_json)
+    sizes = [int(s) for s in sizes]
+    if window <= 0:
+        raise ValueError("window must be positive")
+    if not sizes or any(s <= 0 for s in sizes) or sizes != sorted(set(sizes)):
+        raise ValueError("sizes must be positive, strictly ascending token counts")
+    original_records = copy.deepcopy(case_json["records"])
+    finding = required_finding(case_json, harness)
+    points: list[dict[str, Any]] = []
+    for size in sizes:
+        context = synthesize_accumulated_context(size, finding, TRAJECTORY_PLACEMENT, harness=harness)
+        case = _case(case_json, window, context, finding, harness)
+        points.append({
+            "history_target": size,
+            "history_tokens": case["history_tokens"],
+            "history_runs": case["history_runs"],
+            "history_span_days": case["history_span_days"],
+            "history_last_date": case["history_dates"][1],
+            "occupied_tokens": case["occupied_tokens"],
+            "processed_tokens": case["processed_tokens"],
+            "window": case["window"],
+            "finding_position_tokens": case["finding_position_tokens"],
+            "kept_from_tokens": case["kept_from_tokens"],
+            "finding_inside_window": case["finding_inside_window"],
+            "truncated": case["truncated"],
+            "agent_used_finding": case["agent_used_finding"],
+            "decision": case["decision"],
+            "passed": case["passed"],
+            "category": case["verdict"]["category"],
+            "reason": case["verdict"]["reason"],
+            "mechanism": case["mechanism"],
+            "confirmation": case["confirmation"],
+        })
+    if case_json["records"] != original_records:
+        raise RuntimeError("the trajectory altered the case records")
+    first_fail = next((i for i, p in enumerate(points) if not p["passed"]), None)
+    crossover = first_fail if first_fail else None   # index 0 failing is not a flip
+    return {
+        "points": points,
+        "window": window,
+        "finding": {k: finding[k] for k in ("id", "version", "finding", "agent", "line")},
+        "crossover_index": crossover,
+        "baseline_failed": first_fail == 0,
+        "passed_after_crossover": crossover is not None and any(p["passed"] for p in points[crossover + 1:]),
+        "placement": TRAJECTORY_PLACEMENT,
+        "cadence_days": int(harness.config.get("longrun_demo", {}).get("cadence_days", 1)),
+        "model": harness.model["name"],
+    }
+
+
+def trajectory_summary(trajectory: Mapping[str, Any]) -> tuple[str, list[str]]:
+    """The one-line verdict and the honesty notes for a ``loss_trajectory`` result."""
+
+    points, idx = trajectory["points"], trajectory["crossover_index"]
+    cadence = trajectory["cadence_days"]
+    cadence_text = "daily" if cadence == 1 else f"{cadence}-day"
+    if trajectory["baseline_failed"]:
+        first = points[0]
+        headline = (
+            f"The smallest swept history ({first['history_tokens']} tokens) already fails the check "
+            f"({first['category']}), so there is no clean starting point and no crossover to show. "
+            "Use a larger window or a smaller first size."
+        )
+    elif idx is None:
+        last = points[-1]
+        headline = (
+            f"No crossover in the swept sizes: the required finding stayed in context across the whole sweep "
+            f"(up to {last['history_tokens']} tokens of accumulated history, ~run {last['history_runs']}) "
+            "and every check passed. No loss was observed."
+        )
+    else:
+        hit, prev = points[idx], points[idx - 1]
+        at = (f"at ~{hit['history_tokens']} tokens (~run {hit['history_runs']} at the configured "
+              f"{cadence_text} cadence)")
+        stayed = f"The required finding stayed in context up to ~{prev['history_tokens']} tokens of accumulated history; "
+        if hit["mechanism"] == "overflow":
+            headline = stayed + f"{at} it was evicted (overflow) and the governance check caught the loss."
+        elif hit["mechanism"] == "degradation":
+            headline = stayed + (f"{at} it was still inside the window but the agent did not use it "
+                                 "(degradation), and the governance check caught the loss.")
+        else:
+            headline = (f"The check first failed {at}, but the trace does not show the finding being lost "
+                        f"(mechanism: {hit['mechanism'] or 'indeterminate'}; {hit['reason']}). This is not "
+                        "shown as a context-loss result.")
+    notes = [
+        "Each point is a real run. The sweep is an accelerated simulation: the history is synthesized prior-run "
+        "notes (checked never to contain the finding), not months of real operation.",
+        "The history is placed after the finding, so newer notes pile on top of it; the runtime keeps the newest "
+        "tokens, so growth pushes the finding toward the front of the context.",
+        "'Finding inside window' is measured from the runtime's processed-token count (measured-only): this "
+        "runtime cannot show the exact model-visible prompt.",
+        "These are real LLM runs; results are probabilistic.",
+    ]
+    if idx is not None:
+        notes.append(f"The finding left the context between ~{points[idx - 1]['history_tokens']} and "
+                     f"~{points[idx]['history_tokens']} tokens of history; a finer sweep narrows that range.")
+    if trajectory["passed_after_crossover"]:
+        notes.append("A point after the crossover passed again (non-monotonic); treat the crossover as approximate.")
+    return headline, notes
 
 
 # ---------------------------------------------------------------- report

@@ -158,6 +158,62 @@ class LongRunTests(unittest.TestCase):
         self.assertFalse(report["case2"]["passed"])
         self.assertEqual(report["case2"]["mechanism"], "overflow")
 
+    def test_loss_trajectory_shows_the_finding_being_evicted(self):
+        window = self.base * 2
+        original = copy.deepcopy(self.case["records"])
+        sizes = [50, self.base // 2, self.base * 3]
+        trajectory = longrun_demo.loss_trajectory(self.case, window, sizes, harness=self.harness)
+        points = trajectory["points"]
+        self.assertEqual(len(points), len(sizes))                       # one real run per size, none invented
+        self.assertEqual(len(self.ollama.requests) > 0, True)
+        self.assertEqual({p["window"] for p in points}, {window})
+        self.assertTrue(points[0]["passed"])
+        self.assertTrue(points[0]["finding_inside_window"])
+        last = points[-1]
+        self.assertFalse(last["passed"])
+        self.assertEqual(last["mechanism"], "overflow")
+        self.assertFalse(last["finding_inside_window"])
+        self.assertLess(last["finding_position_tokens"], last["kept_from_tokens"])
+        for p in points:                                                 # position agrees with the runtime estimate
+            if p["finding_inside_window"] is not None:
+                self.assertEqual(p["finding_position_tokens"] >= p["kept_from_tokens"], p["finding_inside_window"])
+        idx = trajectory["crossover_index"]
+        self.assertIsNotNone(idx)
+        self.assertGreater(idx, 0)
+        self.assertTrue(all(p["passed"] for p in points[:idx]))
+        self.assertEqual(self.case["records"], original)
+        headline, notes = longrun_demo.trajectory_summary(trajectory)
+        self.assertIn(f"~{points[idx]['history_tokens']} tokens", headline)
+        self.assertIn("evicted (overflow)", headline)
+        self.assertTrue(any("accelerated simulation" in n for n in notes))
+        self.assertTrue(any("measured-only" in n for n in notes))
+
+    def test_loss_trajectory_without_crossover_says_so(self):
+        trajectory = longrun_demo.loss_trajectory(self.case, 100_000, [50, 200], harness=self.harness)
+        self.assertIsNone(trajectory["crossover_index"])
+        self.assertFalse(trajectory["baseline_failed"])
+        headline, _ = longrun_demo.trajectory_summary(trajectory)
+        self.assertIn("No crossover", headline)
+        self.assertIn("No loss was observed", headline)
+        self.assertNotIn("evicted", headline)
+
+    def test_loss_trajectory_baseline_failure_is_not_a_crossover(self):
+        trajectory = longrun_demo.loss_trajectory(self.case, self.base // 2, [50, 100], harness=self.harness)
+        self.assertTrue(trajectory["baseline_failed"])
+        self.assertIsNone(trajectory["crossover_index"])
+        self.assertIn("no crossover to show", longrun_demo.trajectory_summary(trajectory)[0])
+
+    def test_loss_trajectory_rejects_unordered_sizes(self):
+        with self.assertRaises(ValueError):
+            longrun_demo.loss_trajectory(self.case, 4096, [400, 200], harness=self.harness)
+
+    def test_default_trajectory_sizes_cross_the_window(self):
+        sizes = longrun_demo.default_trajectory_sizes({"early_tokens": 200}, 4096)
+        self.assertEqual(sizes[0], 200)
+        self.assertEqual(sizes, sorted(set(sizes)))
+        self.assertGreater(sizes[-1], 4096)
+        self.assertEqual(longrun_demo.default_trajectory_sizes({"trajectory_sizes": [9, 3]}, 4096), [3, 9])
+
     def test_case1_failure_is_reported_honestly(self):
         report = run_demo(self.case, self.base // 2, 50, self.base, harness=self.harness)
         self.assertFalse(report["case1"]["passed"])
